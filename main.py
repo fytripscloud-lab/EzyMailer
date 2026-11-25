@@ -1841,13 +1841,8 @@ class AppState:
     email_provider: str = "Gmail"
     sending_mode: str = "Manual"
     api_json_paths: list[str] = field(default_factory=list)
-    smtp_host: str = smtp_sender.DEFAULT_HOST
-    smtp_port: int = smtp_sender.DEFAULT_PORT
-    smtp_security: str = "Auto"
-    # [{"email", "password", "sender_name"}] — stays on this machine only.
-    smtp_credentials: list[dict[str, object]] = field(default_factory=list)
-    smtp_sender_name_mode: str = "Auto"
-    smtp_sender_name_custom: str = ""
+    # Last test-email recipient typed in the Active Sessions "Try" dialog —
+    # shared by every row type, not SMTP-specific despite the field name.
     smtp_test_email: str = ""
     api_sender_name_mode: str = "Google account name"
     api_sender_name_custom: str = ""
@@ -2027,48 +2022,13 @@ class ApiAccountHandle:
         return True
 
 
-@dataclass
-class SmtpAccountHandle:
-    """One SMTP credential, used as its own sending lane (no browser tab)."""
-
-    session_id: str
-    title: str
-    account_email: str
-    password: str = field(default="", repr=False)
-    mode: str = "SMTP"
-    browser_name: str = "SMTP"
-    # idle → (queued →) running → done. Stop on the row only pauses a
-    # running lane; a paused lane holds no recipients, so others keep going.
-    lane_state: str = "idle"
-    paused: bool = False
-    lane_taken: int = 0
-    tab_count: int = 1
-    send_completed: int = 0
-    send_total: int = 0
-    fast_compose_sends: int = 0
-    sender_name: str = ""
-    # Set when the server makes this lane unusable (bad login, daily limit).
-    halt_reason: str = ""
-    halt_status: str = ""
-    # (time, recipient, message) for every failed attempt in this campaign.
-    errors: list[tuple[str, str, str]] = field(default_factory=list, repr=False)
-    send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    connection: object | None = field(default=None, repr=False)
-
-    @property
-    def status(self) -> str:
-        if self.halt_reason:
-            return self.halt_status or "Error"
-        if self.lane_state == "running":
-            return "Stopped" if self.paused else "Sending"
-        return {"queued": "Queued", "done": "Done"}.get(self.lane_state, "Ready")
-
-    def is_alive(self) -> bool:
-        return True
-
-
 class SmtpRecipientQueue:
-    """Recipients shared by every SMTP lane of one campaign; lanes pull one at a time."""
+    """Recipients shared by every sending lane of one campaign; lanes pull one at a time.
+
+    Despite the name, this is shared, mode-agnostic infrastructure used by
+    every sending mode's lanes (Gmail/iCloud browser tabs, Gmail API
+    accounts), not just SMTP.
+    """
 
     def __init__(self, recipients: list[str]):
         self._items = list(reversed(recipients))
@@ -4734,7 +4694,7 @@ class DataTabSettingsDialog(QDialog):
 
 
 class SmtpTestDialog(QDialog):
-    """Send one test email from a single SMTP credential using the current setup."""
+    """Send one test email from an Active Sessions row (any sending mode) using the current setup."""
 
     _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -4817,9 +4777,9 @@ class SmtpTestDialog(QDialog):
 
 
 class SmtpErrorsDialog(QDialog):
-    """Every failed send attempt (and any lane-stopping error) for one SMTP credential."""
+    """Every failed send attempt (and any lane-stopping error) for one Active Sessions row."""
 
-    def __init__(self, parent=None, scale: float = 1.0, account: "SmtpAccountHandle | None" = None):
+    def __init__(self, parent=None, scale: float = 1.0, account: object | None = None):
         super().__init__(parent)
         self._scale = scale
         self.cleared = False
@@ -4869,76 +4829,6 @@ class SmtpErrorsDialog(QDialog):
         self.accept()
 
 
-class SmtpConnectionDialog(QDialog):
-    def __init__(self, parent=None, scale: float = 1.0, host: str = "", port: int = 587, security: str = "Auto"):
-        super().__init__(parent)
-        self._scale = scale
-        self.setWindowTitle("SMTP Connection")
-        self.setModal(True)
-        self.setObjectName("outputDialog")
-        self.host_input = QLineEdit(host)
-        self.host_input.setPlaceholderText(smtp_sender.DEFAULT_HOST)
-        self.host_input.setToolTip("SMTP server address, e.g. smtp.gmail.com")
-        self.port_spin = QSpinBox()
-        self.port_spin.setRange(1, 65535)
-        self.port_spin.setValue(int(port))
-        self.port_spin.setToolTip("587 for TLS (STARTTLS), 465 for SSL, 25 for plain")
-        self.security_combo = QComboBox()
-        self.security_combo.addItems(list(smtp_sender.SECURITY_OPTIONS))
-        self.security_combo.setCurrentText(security)
-        self.security_combo.setToolTip("Auto picks by port: 465 → SSL, 587 → TLS, others → TLS when available")
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(_scaled_int(14, self._scale), _scaled_int(14, self._scale), _scaled_int(14, self._scale), _scaled_int(14, self._scale))
-        layout.setSpacing(_scaled_int(10, self._scale))
-
-        card = QFrame()
-        card.setObjectName("dialogCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(_scaled_int(12, self._scale), _scaled_int(12, self._scale), _scaled_int(12, self._scale), _scaled_int(12, self._scale))
-        card_layout.setSpacing(_scaled_int(8, self._scale))
-        title = QLabel("SMTP SERVER")
-        title.setObjectName("sectionTitle")
-        card_layout.addWidget(title)
-        hint = QLabel("Every SMTP credential connects to this server when a campaign starts.")
-        hint.setObjectName("sectionSubtitle")
-        hint.setWordWrap(True)
-        card_layout.addWidget(hint)
-        form = QFormLayout()
-        form.setSpacing(_scaled_int(8, self._scale))
-        form.addRow("Server", self.host_input)
-        form.addRow("Port", self.port_spin)
-        form.addRow("Security", self.security_combo)
-        card_layout.addLayout(form)
-        layout.addWidget(card)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
-        defaults_button = buttons.addButton("Restore defaults", QDialogButtonBox.ResetRole)
-        defaults_button.setToolTip(f"{smtp_sender.DEFAULT_HOST} • {smtp_sender.DEFAULT_PORT} • Auto")
-        defaults_button.clicked.connect(self._restore_defaults)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.setMinimumWidth(_scaled_int(380, self._scale))
-
-    def _restore_defaults(self) -> None:
-        self.host_input.setText(smtp_sender.DEFAULT_HOST)
-        self.port_spin.setValue(smtp_sender.DEFAULT_PORT)
-        self.security_combo.setCurrentText("Auto")
-
-    def values(self) -> tuple[str, int, str]:
-        return (
-            self.host_input.text().strip() or smtp_sender.DEFAULT_HOST,
-            int(self.port_spin.value()),
-            self.security_combo.currentText(),
-        )
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self.adjustSize()
-        _center_dialog_on_app_window(self)
 
 
 class FileFormatDialog(QDialog):
@@ -6383,20 +6273,11 @@ class DashboardPage(QWidget):
         self.tab_spin = QSpinBox()
         self.sending_mode_manual_button = QPushButton("Manual")
         self.sending_mode_api_button = QPushButton("API JSON")
-        self.sending_mode_smtp_button = QPushButton("SMTP")
         self.api_json_section = QWidget()
-        self.smtp_section = QWidget()
-        self.smtp_settings_button = QPushButton("⚙")
-        self.smtp_connection_summary = QLabel("")
-        self.smtp_upload_button = QPushButton("Upload")
-        self.smtp_sample_button = QPushButton("Sample")
-        self.smtp_clear_button = QPushButton("Clear")
-        self.smtp_capacity_label = QLabel("")
-        self.smtp_limit_spin = QSpinBox()
         self.api_limit_spin = QSpinBox()
         self.manual_limit_spin = QSpinBox()
-        self.smtp_sender_name_combo = QComboBox()
-        self.smtp_sender_name_input = QLineEdit()
+        # Shared, debounced save timer for sidebar settings changes (API
+        # sender-name settings, etc.) — not SMTP-specific despite the name.
         self._smtp_save_timer = QTimer(self)
         self._smtp_save_timer.setSingleShot(True)
         self._smtp_save_timer.setInterval(400)
@@ -6486,9 +6367,6 @@ class DashboardPage(QWidget):
         self.fast_compose_checkbox = QCheckBox("Reuse one warm Gmail tab (faster, lower CPU)")
         self._campaign_threads: list[QThread] = []
         self._api_accounts: list[ApiAccountHandle] = []
-        self._smtp_accounts: list[SmtpAccountHandle] = []
-        # host/port/security frozen at Start Campaign; workers read only this.
-        self._smtp_campaign_config: dict[str, object] = {}
         self._lane_queue: SmtpRecipientQueue | None = None
         self._lane_task_factory: Callable[[str], dict[str, str]] | None = None
         self._lane_name_pickers: dict[str, "_UniquePicker"] = {}
@@ -6661,22 +6539,17 @@ class DashboardPage(QWidget):
         sending_mode_card, sending_mode_layout = self._card("Sending Mode", "Choose how campaign emails are sent.")
         self._configure_segmented_button(self.sending_mode_manual_button, checked=self.state.sending_mode == "Manual")
         self._configure_segmented_button(self.sending_mode_api_button, checked=self.state.sending_mode == "API JSON")
-        self._configure_segmented_button(self.sending_mode_smtp_button, checked=self.state.sending_mode == "SMTP")
         sending_mode_group = QButtonGroup(self)
         sending_mode_group.setExclusive(True)
         sending_mode_group.addButton(self.sending_mode_manual_button)
         sending_mode_group.addButton(self.sending_mode_api_button)
-        sending_mode_group.addButton(self.sending_mode_smtp_button)
         self.sending_mode_manual_button.clicked.connect(lambda: self._set_sending_mode("Manual"))
         self.sending_mode_api_button.clicked.connect(lambda: self._set_sending_mode("API JSON"))
-        self.sending_mode_smtp_button.clicked.connect(lambda: self._set_sending_mode("SMTP"))
         self.sending_mode_manual_button.setToolTip("Send by driving the Gmail compose UI in a browser window")
         self.sending_mode_api_button.setToolTip("Send through the Gmail API using uploaded account JSON credentials")
-        self.sending_mode_smtp_button.setToolTip("Send through an SMTP server using uploaded email + password credentials")
         sending_mode_row = QHBoxLayout()
         sending_mode_row.addWidget(self.sending_mode_manual_button)
         sending_mode_row.addWidget(self.sending_mode_api_button)
-        sending_mode_row.addWidget(self.sending_mode_smtp_button)
         sending_mode_layout.addLayout(sending_mode_row)
 
         api_json_layout = QVBoxLayout(self.api_json_section)
@@ -6704,12 +6577,6 @@ class DashboardPage(QWidget):
         api_json_layout.addWidget(self.api_sender_name_input)
         self.api_json_section.setVisible(self.state.sending_mode == "API JSON")
         sending_mode_layout.addWidget(self.api_json_section)
-
-        smtp_section_layout = QVBoxLayout(self.smtp_section)
-        smtp_section_layout.setContentsMargins(0, 0, 0, 0)
-        smtp_section_layout.setSpacing(_scaled_int(10, self._scale))
-        smtp_section_layout.addWidget(self._build_smtp_connection_card())
-        smtp_section_layout.addWidget(self._build_smtp_credentials_card())
 
         launch_card, launch_layout = self._card("Browser Session Controls")
         self.browser_session_card = launch_card
@@ -6842,8 +6709,6 @@ class DashboardPage(QWidget):
         self.session_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         sessions_layout.addWidget(self.session_list)
 
-        # SMTP needs no browser, so its cards take the browser cards' place and
-        # Active Sessions grows into whatever height is left.
         self.browser_controls_page = QWidget()
         browser_controls_layout = QVBoxLayout(self.browser_controls_page)
         browser_controls_layout.setContentsMargins(0, 0, 0, 0)
@@ -6852,112 +6717,11 @@ class DashboardPage(QWidget):
         browser_controls_layout.addWidget(mode_card)
 
         layout.addWidget(sending_mode_card)
-        layout.addWidget(self.smtp_section)
         layout.addWidget(self.browser_controls_page)
         layout.addWidget(sessions_card, 2)
         self._apply_sending_mode_visibility()
 
         return sidebar
-
-    def _build_smtp_connection_card(self) -> QWidget:
-        card, layout = self._card("")
-        header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("SMTP Connection")
-        title.setObjectName("sectionTitle")
-        header_row.addWidget(title, 1)
-        self.smtp_settings_button.setObjectName("secondaryButton")
-        self.smtp_settings_button.setFixedWidth(_scaled_int(30, self._scale))
-        self.smtp_settings_button.setToolTip("SMTP server, port and security")
-        self.smtp_settings_button.setCursor(Qt.PointingHandCursor)
-        self.smtp_settings_button.clicked.connect(self._open_smtp_connection_settings)
-        header_row.addWidget(self.smtp_settings_button, 0, Qt.AlignTop)
-        layout.addLayout(header_row)
-        self.smtp_connection_summary.setObjectName("sectionSubtitle")
-        self.smtp_connection_summary.setWordWrap(True)
-        layout.addWidget(self.smtp_connection_summary)
-        self._smtp_save_timer.timeout.connect(self._persist_browser_state)
-        self._refresh_smtp_connection_summary()
-        return card
-
-    def _refresh_smtp_connection_summary(self) -> None:
-        self.smtp_connection_summary.setText(
-            f"{self.state.smtp_host}:{self.state.smtp_port} • {self.state.smtp_security}"
-        )
-
-    def _open_smtp_connection_settings(self) -> None:
-        if self._campaign_active:
-            self.notify("Wait for the campaign to finish before changing the SMTP server")
-            return
-        dialog = SmtpConnectionDialog(
-            self,
-            scale=self._scale,
-            host=self.state.smtp_host,
-            port=int(self.state.smtp_port),
-            security=self.state.smtp_security,
-        )
-        if dialog.exec() != QDialog.Accepted:
-            return
-        host, port, security = dialog.values()
-        if (host, port, security) == (self.state.smtp_host, int(self.state.smtp_port), self.state.smtp_security):
-            return
-        self.state.smtp_host, self.state.smtp_port, self.state.smtp_security = host, port, security
-        self._refresh_smtp_connection_summary()
-        self._persist_browser_state()
-        self._log_action(f"SMTP server set to {host}:{port} ({security})")
-
-    def _build_smtp_credentials_card(self) -> QWidget:
-        card, layout = self._card("")
-        header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("SMTP Credentials")
-        title.setObjectName("sectionTitle")
-        header_row.addWidget(title, 1)
-        self.smtp_sample_button.setFlat(True)
-        self.smtp_sample_button.setCursor(Qt.PointingHandCursor)
-        self.smtp_sample_button.setToolTip("Download a sample CSV showing the upload format (email, password)")
-        self.smtp_sample_button.setStyleSheet(
-            "QPushButton { background: transparent; border: none; padding: 0 2px; color: #4fa3ff; text-decoration: underline; }"
-            "QPushButton:hover { color: #7cbcff; }"
-        )
-        self.smtp_sample_button.clicked.connect(self._download_smtp_sample)
-        header_row.addWidget(self.smtp_sample_button, 0, Qt.AlignVCenter)
-        layout.addLayout(header_row)
-        self.smtp_capacity_label.setObjectName("sectionHint")
-        layout.addWidget(self.smtp_capacity_label)
-
-        buttons_row = QHBoxLayout()
-        self.smtp_upload_button.setObjectName("secondaryButton")
-        self.smtp_upload_button.setToolTip("Upload CSV or Excel (.xlsx, .xls) files with Email and Password columns")
-        self.smtp_upload_button.clicked.connect(lambda: self._upload_smtp_credentials())
-        self._apply_button_icon(self.smtp_upload_button, QStyle.SP_DialogOpenButton)
-        self.smtp_clear_button.setObjectName("secondaryButton")
-        self.smtp_clear_button.setToolTip("Remove every SMTP credential")
-        self.smtp_clear_button.clicked.connect(lambda: self._clear_smtp_credentials())
-        self._apply_button_icon(self.smtp_clear_button, QStyle.SP_BrowserReload)
-        buttons_row.addWidget(self.smtp_upload_button)
-        buttons_row.addWidget(self.smtp_clear_button)
-        layout.addLayout(buttons_row)
-
-        self._configure_limit_spin(self.smtp_limit_spin, "Maximum emails each sender sends in one campaign — the same value as Settings → Per-sender limit (per SMTP credential)")
-        layout.addWidget(self._labeled_value_row("Per sender limit", self.smtp_limit_spin))
-
-        self.smtp_sender_name_combo.addItems(list(smtp_sender.SENDER_NAME_OPTIONS))
-        for index, option in enumerate(smtp_sender.SENDER_NAME_OPTIONS):
-            self.smtp_sender_name_combo.setItemData(index, smtp_sender.SENDER_NAME_TOOLTIPS[option], Qt.ToolTipRole)
-        self.smtp_sender_name_combo.setCurrentText(self.state.smtp_sender_name_mode)
-        self.smtp_sender_name_combo.setToolTip(
-            "Name shown as the sender. Auto keeps one fixed random name per credential."
-        )
-        self.smtp_sender_name_combo.currentTextChanged.connect(self._smtp_settings_changed)
-        layout.addWidget(self._labeled_value_row("Sender Name", self.smtp_sender_name_combo))
-        self.smtp_sender_name_input.setText(self.state.smtp_sender_name_custom)
-        self.smtp_sender_name_input.setPlaceholderText("Type a sender name")
-        self.smtp_sender_name_input.setToolTip("Used as the sender name for every credential")
-        self.smtp_sender_name_input.textChanged.connect(self._smtp_settings_changed)
-        layout.addWidget(self.smtp_sender_name_input)
-        self._refresh_smtp_section()
-        return card
 
     def _build_content(self) -> QWidget:
         content = QFrame()
@@ -9443,7 +9207,6 @@ class DashboardPage(QWidget):
         for button, tip in (
             (self.sending_mode_manual_button, "Send by driving the Gmail compose UI in a browser window"),
             (self.sending_mode_api_button, "Send through the Gmail API using uploaded account JSON credentials"),
-            (self.sending_mode_smtp_button, "Send through an SMTP server using uploaded email + password credentials"),
         ):
             button.setEnabled(not locked)
             button.setToolTip(lock_tip if locked else tip)
@@ -9452,28 +9215,15 @@ class DashboardPage(QWidget):
         mode = self.state.sending_mode
         self.sending_mode_manual_button.setChecked(mode == "Manual")
         self.sending_mode_api_button.setChecked(mode == "API JSON")
-        self.sending_mode_smtp_button.setChecked(mode == "SMTP")
 
     def _apply_sending_mode_visibility(self) -> None:
-        """SMTP needs no browser, so its cards replace the browser ones."""
         mode = self.state.sending_mode
-        smtp = mode == "SMTP"
         self.api_json_section.setVisible(mode == "API JSON")
-        controls_page = getattr(self, "browser_controls_page", None)
-        # Hide the outgoing cards first: showing both at once, even briefly,
-        # raises the sidebar minimum and the window grows to fit it.
-        outgoing, incoming = (controls_page, self.smtp_section) if smtp else (self.smtp_section, controls_page)
-        if outgoing is not None:
-            outgoing.setVisible(False)
-        if incoming is not None:
-            incoming.setVisible(True)
         # Rows are sized to fit the list; never scroll sideways.
         self.session_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         subtitle = getattr(self, "sessions_subtitle_label", None)
         if subtitle is not None:
-            subtitle.setText(
-                "SMTP credentials and their sending progress." if smtp else "Open browser windows and their current state."
-            )
+            subtitle.setText("Open browser windows and their current state.")
 
     def _set_sending_mode(self, mode: str) -> None:
         if mode != self.state.sending_mode and self._has_active_session():
@@ -9655,12 +9405,6 @@ class DashboardPage(QWidget):
             "email_provider": self.state.email_provider,
             "sending_mode": self.state.sending_mode,
             "api_json_paths": list(self.state.api_json_paths),
-            "smtp_host": self.state.smtp_host,
-            "smtp_port": int(self.state.smtp_port),
-            "smtp_security": self.state.smtp_security,
-            "smtp_credentials": [dict(item) for item in self.state.smtp_credentials],
-            "smtp_sender_name_mode": self.state.smtp_sender_name_mode,
-            "smtp_sender_name_custom": self.state.smtp_sender_name_custom,
             "smtp_test_email": self.state.smtp_test_email,
             "api_sender_name_mode": self.state.api_sender_name_mode,
             "api_sender_name_custom": self.state.api_sender_name_custom,
@@ -9690,7 +9434,9 @@ class DashboardPage(QWidget):
 
         self.state.browser_mode = browser_mode if browser_mode in {"Incognito", "Normal"} else "Incognito"
         self.state.email_provider = email_provider if email_provider in {"Gmail", "iCloud"} else "Gmail"
-        self.state.sending_mode = sending_mode if sending_mode in {"Manual", "API JSON", "SMTP"} else "Manual"
+        # Older saved state may still say "SMTP" (now a separate app, EzySMTP)
+        # — fall back to Manual rather than restoring a mode that no longer exists.
+        self.state.sending_mode = sending_mode if sending_mode in {"Manual", "API JSON"} else "Manual"
         self.state.api_json_paths = self._discover_saved_api_accounts(api_json_paths)
         self.state.launch_preset = launch_preset
         self.state.window_count = window_count
@@ -9705,16 +9451,6 @@ class DashboardPage(QWidget):
             spin.blockSignals(False)
 
     def _apply_smtp_state_payload(self, payload: dict[str, object]) -> None:
-        self.state.smtp_host = str(payload.get("smtp_host") or smtp_sender.DEFAULT_HOST).strip() or smtp_sender.DEFAULT_HOST
-        try:
-            self.state.smtp_port = max(1, min(65535, int(payload.get("smtp_port") or smtp_sender.DEFAULT_PORT)))
-        except Exception:
-            self.state.smtp_port = smtp_sender.DEFAULT_PORT
-        security = str(payload.get("smtp_security") or "Auto")
-        self.state.smtp_security = security if security in smtp_sender.SECURITY_OPTIONS else "Auto"
-        name_mode = str(payload.get("smtp_sender_name_mode") or "Auto")
-        self.state.smtp_sender_name_mode = name_mode if name_mode in smtp_sender.SENDER_NAME_OPTIONS else "Auto"
-        self.state.smtp_sender_name_custom = str(payload.get("smtp_sender_name_custom") or "")
         self.state.smtp_test_email = str(payload.get("smtp_test_email") or "")
         api_mode = str(payload.get("api_sender_name_mode") or smtp_sender.ACCOUNT_SENDER_NAME)
         self.state.api_sender_name_mode = api_mode if api_mode in smtp_sender.API_SENDER_NAME_OPTIONS else smtp_sender.ACCOUNT_SENDER_NAME
@@ -9732,43 +9468,10 @@ class DashboardPage(QWidget):
             for widget in (self.api_sender_name_combo, self.api_sender_name_input):
                 widget.blockSignals(False)
         self.api_sender_name_input.setVisible(self.state.api_sender_name_mode == "Custom")
-        raw_credentials = payload.get("smtp_credentials") or []
-        self.state.smtp_credentials = [
-            {
-                "email": str(item.get("email") or "").strip(),
-                "password": str(item.get("password") or ""),
-                # Fixed name for the "Auto" sender-name option, assigned on first send.
-                "sender_name": str(item.get("sender_name") or ""),
-            }
-            for item in (raw_credentials if isinstance(raw_credentials, list) else [])
-            if isinstance(item, dict) and str(item.get("email") or "").strip() and item.get("password")
-        ]
-        self._rebuild_smtp_accounts()
-        widgets = (
-            self.smtp_sender_name_combo,
-            self.smtp_sender_name_input,
-        )
-        for widget in widgets:
-            widget.blockSignals(True)
-        try:
-            self.smtp_sender_name_combo.setCurrentText(self.state.smtp_sender_name_mode)
-            self.smtp_sender_name_input.setText(self.state.smtp_sender_name_custom)
-        finally:
-            for widget in widgets:
-                widget.blockSignals(False)
-        self._refresh_smtp_connection_summary()
-        self._refresh_smtp_section()
-
-    def _smtp_settings_changed(self, *_args) -> None:
-        self.state.smtp_sender_name_mode = self.smtp_sender_name_combo.currentText()
-        self.state.smtp_sender_name_custom = self.smtp_sender_name_input.text().strip()
-        self._refresh_smtp_section()
-        # Debounced: typing a custom name shouldn't write the local DB per keystroke.
-        self._smtp_save_timer.start()
 
     def _limit_spins(self) -> tuple[QSpinBox, ...]:
-        """Every "Per sender limit" control: the three sidebar ones + Settings."""
-        return (self.smtp_limit_spin, self.api_limit_spin, self.manual_limit_spin, self.sender_limit)
+        """Every "Per sender limit" control: the sidebar ones + Settings."""
+        return (self.api_limit_spin, self.manual_limit_spin, self.sender_limit)
 
     def _configure_limit_spin(self, spin: QSpinBox, tooltip: str) -> None:
         spin.setRange(1, SENDER_LIMIT_MAX)
@@ -9786,19 +9489,17 @@ class DashboardPage(QWidget):
                 spin.blockSignals(True)
                 spin.setValue(value)
                 spin.blockSignals(False)
-        self._refresh_smtp_section()
         self._schedule_sending_settings_save()
 
     def _sender_limit_changed_quiet(self, value: int) -> None:
         """Mirror a loaded Settings value into the sidebar controls without saving."""
-        for spin in (self.smtp_limit_spin, self.api_limit_spin, self.manual_limit_spin):
+        for spin in (self.api_limit_spin, self.manual_limit_spin):
             spin.blockSignals(True)
             spin.setValue(max(1, int(value)))
             spin.blockSignals(False)
-        self._refresh_smtp_section()
 
     def _row_limit(self, row) -> int:
-        """Per-sender limit for one Active Sessions row (credential, account or window)."""
+        """Per-sender limit for one Active Sessions row (account or window)."""
         return max(1, int(self.state.sender_limit))
 
     def _mode_limit(self) -> int:
@@ -9810,128 +9511,9 @@ class DashboardPage(QWidget):
         self.api_sender_name_input.setVisible(self.state.api_sender_name_mode == "Custom")
         self._smtp_save_timer.start()
 
-    def _refresh_smtp_section(self) -> None:
-        count = len(self.state.smtp_credentials)
-        if count:
-            noun = "credential" if count == 1 else "credentials"
-            capacity = count * int(self.state.sender_limit)
-            self.smtp_capacity_label.setText(f"{count} {noun} • up to {capacity} emails")
-        self.smtp_capacity_label.setVisible(bool(count))
-        self.smtp_clear_button.setEnabled(bool(count) and not self._campaign_active)
-        self.smtp_sender_name_input.setVisible(self.state.smtp_sender_name_mode == "Custom")
-
-    def _rebuild_smtp_accounts(self) -> None:
-        """Keep one SmtpAccountHandle per saved credential, preserving live ones."""
-        existing = {account.account_email.lower(): account for account in self._smtp_accounts}
-        accounts: list[SmtpAccountHandle] = []
-        for item in self.state.smtp_credentials:
-            email = str(item["email"])
-            account = existing.get(email.lower())
-            if account is None:
-                account = SmtpAccountHandle(session_id=f"smtp:{uuid.uuid4().hex[:10]}", title=email, account_email=email)
-            account.password = str(item["password"])
-            accounts.append(account)
-        self._smtp_accounts = accounts
-
-    def _upload_smtp_credentials(self) -> None:
-        file_paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Upload SMTP credentials",
-            "",
-            "Credential files (*.csv *.xlsx *.xls *.txt);;CSV files (*.csv);;Excel files (*.xlsx *.xls);;All files (*)",
-        )
-        if not file_paths:
-            return
-        index = {str(item["email"]).lower(): item for item in self.state.smtp_credentials}
-        added = updated = 0
-        for file_name in file_paths:
-            path = Path(file_name)
-            try:
-                parsed = smtp_sender.read_credentials_file(path)
-            except Exception as exc:
-                self._log_action(f"Could not read SMTP credential file {path.name}: {exc}")
-                continue
-            if not parsed:
-                self._log_action(f"No email + password rows found in {path.name}")
-            for email, password in parsed:
-                current = index.get(email.lower())
-                if current is None:
-                    current = {"email": email, "password": password, "sender_name": ""}
-                    self.state.smtp_credentials.append(current)
-                    index[email.lower()] = current
-                    added += 1
-                elif current["password"] != password:
-                    current["password"] = password
-                    updated += 1
-        if not (added or updated):
-            self.notify("No new SMTP credentials found — use the Sample file's Email, Password columns")
-            return
-        self._rebuild_smtp_accounts()
-        self._refresh_smtp_section()
-        self._refresh_sessions()
-        self._persist_browser_state()
-        message = f"Added {added} SMTP credential(s)" + (f", updated {updated}" if updated else "")
-        self._log_action(message)
-        self.notify(message)
-
-    def _download_smtp_sample(self) -> None:
-        default_path = Path.home() / "Downloads" / "smtp-credentials-sample.csv"
-        file_name, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save sample SMTP credentials file",
-            str(default_path),
-            "CSV files (*.csv)",
-        )
-        if not file_name:
-            return
-        path = Path(file_name)
-        if path.suffix.lower() != ".csv":
-            path = path.with_suffix(".csv")
-        try:
-            path.write_text(smtp_sender.SAMPLE_CREDENTIALS_CSV, encoding="utf-8")
-        except Exception as exc:
-            self.notify(f"Could not save the sample file: {exc}")
-            return
-        self._log_action(f"Saved sample SMTP credentials file to {path}")
-        self.notify(f"Sample saved: {path.name}")
-
-    def _remove_smtp_credential(self, email: str) -> None:
-        if self._campaign_active:
-            self.notify("Wait for the campaign to finish before removing credentials")
-            return
-        self.state.smtp_credentials = [
-            item for item in self.state.smtp_credentials if str(item["email"]).lower() != email.lower()
-        ]
-        self._rebuild_smtp_accounts()
-        self._refresh_smtp_section()
-        self._refresh_sessions()
-        self._persist_browser_state()
-        self._log_action(f"Removed SMTP credential {email}")
-
-    def _clear_smtp_credentials(self) -> None:
-        if self._campaign_active or not self.state.smtp_credentials:
-            return
-        reply = QMessageBox.question(
-            self,
-            "Clear SMTP credentials",
-            f"Remove all {len(self.state.smtp_credentials)} SMTP credential(s)?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply != QMessageBox.Yes:
-            return
-        self.state.smtp_credentials = []
-        self._rebuild_smtp_accounts()
-        self._refresh_smtp_section()
-        self._refresh_sessions()
-        self._persist_browser_state()
-        self._log_action("Cleared all SMTP credentials")
-
     def _lane_rows(self) -> list:
         """Active Sessions rows that can send in the current sending mode."""
         mode = self.state.sending_mode
-        if mode == "SMTP":
-            return list(self._smtp_accounts)
         if mode == "API JSON":
             return list(self._api_accounts)
         return list(self._browser_sessions)
@@ -9994,8 +9576,6 @@ class DashboardPage(QWidget):
             self._start_single_row(row)
         self._refresh_sessions()
 
-    _smtp_row_action = _lane_row_action
-
     def _start_queued_row_now(self, row) -> None:
         jobs = [job for job in self._campaign_worker_queue if job.get("queue_lane", (None,))[0] is row]
         self._campaign_worker_queue = [job for job in self._campaign_worker_queue if job not in jobs]
@@ -10011,8 +9591,6 @@ class DashboardPage(QWidget):
             send_fn=lambda email, r=row: self._start_row_test_send(r, email),
         )
         dialog.exec()
-
-    _open_smtp_test = _open_row_test
 
     def _test_email_task(self, row, recipient: str) -> tuple[dict[str, str], list[str], str, bool]:
         """The current subject/body/attachment for one test recipient (tags resolved)."""
@@ -10065,28 +9643,7 @@ class DashboardPage(QWidget):
                 temp_dir=temp_dir,
             )
 
-        if isinstance(row, SmtpAccountHandle):
-            host, port, security = self.state.smtp_host, int(self.state.smtp_port), self.state.smtp_security
-            email, password = row.account_email, row.password
-
-            def send() -> str:
-                temp_dir = Path(tempfile.mkdtemp(prefix="ezymailer-test-"))
-                try:
-                    attachment_paths = build_attachments(temp_dir)
-                    client = smtp_sender.connect(host, port, security, email, password)
-                    try:
-                        smtp_sender.send_message(
-                            client, email, recipient, task["subject"], task["body_text"],
-                            sender_name=sender_name, html_body=task.get("body_html") or None,
-                            attachment_paths=attachment_paths,
-                        )
-                    finally:
-                        smtp_sender.close(client)
-                finally:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-                return sender_name
-
-        elif isinstance(row, ApiAccountHandle):
+        if isinstance(row, ApiAccountHandle):
 
             def send() -> str:
                 temp_dir = Path(tempfile.mkdtemp(prefix="ezymailer-test-"))
@@ -10135,16 +9692,12 @@ class DashboardPage(QWidget):
         background.failed.connect(lambda message: (forget(), self._log_action(f"Test email from {name} failed: {message}")))
         return background
 
-    _start_smtp_test_send = _start_row_test_send
-
     def _show_row_errors(self, row) -> None:
         dialog = SmtpErrorsDialog(self, scale=self._scale, account=row)
         dialog.exec()
         if dialog.cleared:
             row.errors.clear()
             self._refresh_sessions()
-
-    _show_smtp_errors = _show_row_errors
 
     def _load_browser_state(self) -> None:
         payload = _load_ui_state(LOCAL_BROWSER_STATE_KEY)
@@ -11014,14 +10567,8 @@ class DashboardPage(QWidget):
             self.manual_limit_spin,
             self.api_sender_name_combo,
             self.api_sender_name_input,
-            self.smtp_settings_button,
-            self.smtp_upload_button,
-            self.smtp_limit_spin,
-            self.smtp_sender_name_combo,
-            self.smtp_sender_name_input,
         ):
             control.setEnabled(not runtime_busy)
-        self._refresh_smtp_section()
         self._update_sending_mode_lock()
         for control in (
             getattr(self, "data_load_button", None),
@@ -11129,7 +10676,7 @@ class DashboardPage(QWidget):
 
     def _queue_campaign_job(self, job: dict[str, object]) -> None:
         session = job["session"]
-        if isinstance(session, (BrowserSessionHandle, ApiAccountHandle, SmtpAccountHandle)):
+        if isinstance(session, (BrowserSessionHandle, ApiAccountHandle)):
             session.send_completed = 0
             session.send_total = int(job["task_total"])
         lane_id = str(session.session_id)
@@ -11140,8 +10687,6 @@ class DashboardPage(QWidget):
         thread = QThread(self)
         if "send_callback" in job:
             send_callback = job["send_callback"]
-        elif isinstance(session, SmtpAccountHandle):
-            send_callback = self._send_via_smtp
         elif isinstance(session, ApiAccountHandle):
             send_callback = self._send_via_gmail_api
         else:
@@ -11171,7 +10716,7 @@ class DashboardPage(QWidget):
             ),
             file_name_mode=str(self._pending_campaign_payload.get("attachment_file_name_mode") or self.attach_file_name_mode or "auto"),
             window_send_mode=getattr(self.state, "window_send_mode", "Parallel"),
-            cleanup_callback=self._finish_smtp_lane if isinstance(session, SmtpAccountHandle) else None,
+            cleanup_callback=None,
             draft_recovery=(
                 self._send_campaign_drafts
                 if isinstance(session, (BrowserSessionHandle, BrowserTabHandle))
@@ -11212,7 +10757,7 @@ class DashboardPage(QWidget):
         self._update_campaign_action_state()
 
     def _refresh_window_campaign_counts(self, *, refresh_ui: bool = True) -> None:
-        for session in (*self._browser_sessions, *self._api_accounts, *self._smtp_accounts):
+        for session in (*self._browser_sessions, *self._api_accounts):
             lane_ids = [
                 lane_id
                 for lane_id, parent_id in self._campaign_lane_parents.items()
@@ -11270,7 +10815,7 @@ class DashboardPage(QWidget):
         lane_queue = self._lane_queue
         self._lane_queue = None
         if lane_queue is not None:
-            for row in (*self._smtp_accounts, *self._api_accounts, *self._browser_sessions):
+            for row in (*self._api_accounts, *self._browser_sessions):
                 row.paused = False
                 if row.lane_state != "done":
                     row.lane_state = "idle"
@@ -11435,10 +10980,6 @@ class DashboardPage(QWidget):
             self._refresh_campaign_action_state()
             return
 
-        if self.state.sending_mode == "SMTP":
-            self._start_queue_campaign(payload)
-            return
-
         if self.state.sending_mode == "API JSON":
             if not self._api_json_accounts_ready():
                 self._log_action("Campaign requested: preparing Gmail API accounts first")
@@ -11498,37 +11039,18 @@ class DashboardPage(QWidget):
         self._persist_browser_state()
         self._log_action(f"{account.account_email or account.title} is online")
 
-    def _smtp_credential_item(self, email: str) -> dict[str, object] | None:
-        for item in self.state.smtp_credentials:
-            if str(item["email"]).lower() == email.lower():
-                return item
-        return None
-
     def _taken_sender_names(self) -> set[str]:
-        names = {str(item.get("sender_name")) for item in self.state.smtp_credentials if item.get("sender_name")}
-        names |= {name for name in self.state.api_sender_names.values() if name}
-        return names
+        return {name for name in self.state.api_sender_names.values() if name}
 
     def _row_sender_name(self, row, pickers: dict[str, "_UniquePicker"], taken: set[str]) -> str:
         """Sender name for one row for this campaign (or test).
 
-        "Auto" gives each SMTP credential / API account one random name the
-        first time it sends and keeps it for every later campaign; the other
-        tag options pick a fresh name each time. Browser (Manual) sending
-        always uses the Gmail account's own name.
+        "Auto" gives each API account one random name the first time it
+        sends and keeps it for every later campaign; the other tag options
+        pick a fresh name each time. Browser (Manual) sending always uses
+        the Gmail account's own name.
         """
-        if isinstance(row, SmtpAccountHandle):
-            mode, custom, default = self.state.smtp_sender_name_mode, self.state.smtp_sender_name_custom, ""
-            item = self._smtp_credential_item(row.account_email)
-
-            def get_fixed() -> str:
-                return str(item.get("sender_name") or "") if item is not None else ""
-
-            def set_fixed(value: str) -> None:
-                if item is not None:
-                    item["sender_name"] = value
-
-        elif isinstance(row, ApiAccountHandle):
+        if isinstance(row, ApiAccountHandle):
             mode, custom, default = self.state.api_sender_name_mode, self.state.api_sender_name_custom, row.display_name
             key = row.account_email.lower()
 
@@ -11571,7 +11093,6 @@ class DashboardPage(QWidget):
         rows = [row for row in self._lane_rows() if self._row_can_send(row)]
         if not rows:
             message = {
-                "SMTP": "Upload SMTP credentials before starting the campaign",
                 "API JSON": "No Gmail API accounts are ready",
             }.get(self.state.sending_mode, "Open browser windows first")
             self.notify(message)
@@ -11581,7 +11102,7 @@ class DashboardPage(QWidget):
         recipients = [str(item).strip() for item in (payload.get("recipients") or []) if str(item).strip()]
         capacity = len(rows) * limit
         if len(recipients) > capacity:
-            noun = {"SMTP": "credential(s)", "API JSON": "account(s)"}.get(self.state.sending_mode, "window(s)")
+            noun = {"API JSON": "account(s)"}.get(self.state.sending_mode, "window(s)")
             reply = QMessageBox.question(
                 self,
                 "Not enough sending capacity",
@@ -11595,13 +11116,7 @@ class DashboardPage(QWidget):
                 return
         if not self._begin_queue_campaign(payload):
             return
-        if self.state.sending_mode == "SMTP":
-            self._log_action(
-                f"SMTP campaign via {self.state.smtp_host}:{self.state.smtp_port} "
-                f"({self.state.smtp_security}) using {len(rows)} credential(s)"
-            )
-        else:
-            self._log_action(f"Campaign started on {len(rows)} {self.state.sending_mode} session(s)")
+        self._log_action(f"Campaign started on {len(rows)} {self.state.sending_mode} session(s)")
         if self.state.window_send_mode == "Sequential":
             for row in rows:
                 row.lane_state = "queued"
@@ -11613,8 +11128,6 @@ class DashboardPage(QWidget):
             for row in rows:
                 self._launch_row(row)
         self._refresh_sessions()
-
-    _start_smtp_campaign = _start_queue_campaign
 
     def _start_single_row(self, row) -> None:
         """Start on an idle row with no campaign running: send from this row alone."""
@@ -11680,19 +11193,11 @@ class DashboardPage(QWidget):
         self._lane_task_factory = self._campaign_task_factory(
             subject_template, body_template, attachment_html, attachment_formats, file_name_value, body_html_template
         )
-        self._smtp_campaign_config = {
-            "host": self.state.smtp_host,
-            "port": int(self.state.smtp_port),
-            "security": self.state.smtp_security,
-        }
         # Shared by every row of this campaign so rows get different names.
         self._lane_name_pickers = self._build_campaign_unique_pickers()
         self._lane_taken_names = self._taken_sender_names()
         self._lane_row_of.clear()
-        for row in (*self._smtp_accounts, *self._api_accounts, *self._browser_sessions):
-            if isinstance(row, SmtpAccountHandle):
-                smtp_sender.close(row.connection)
-                row.connection = None
+        for row in (*self._api_accounts, *self._browser_sessions):
             row.halt_reason = row.halt_status = ""
             row.errors.clear()
             row.lane_taken = row.send_completed = row.send_total = 0
@@ -11739,8 +11244,6 @@ class DashboardPage(QWidget):
 
     def _row_lane_specs(self, row) -> list[tuple[object, Callable[..., None], int]]:
         """(lane session, send callback, row limit) for each lane of one row."""
-        if isinstance(row, SmtpAccountHandle):
-            return [(row, self._send_via_smtp, self._row_limit(row))]
         if isinstance(row, ApiAccountHandle):
             return [(row, self._lane_error_recorder(row, self._send_via_gmail_api), self._row_limit(row))]
         send = self._lane_error_recorder(row, self._send_compose_with_playwright)
@@ -11763,7 +11266,7 @@ class DashboardPage(QWidget):
         ]
 
     def _assign_row_sender_name(self, row) -> None:
-        if isinstance(row, (SmtpAccountHandle, ApiAccountHandle)):
+        if isinstance(row, ApiAccountHandle):
             row.sender_name = self._row_sender_name(row, self._lane_name_pickers, self._lane_taken_names)
             self._persist_sender_names_if_changed()
 
@@ -14207,108 +13710,6 @@ class DashboardPage(QWidget):
         finally:
             if attachment_temp_dir is not None:
                 shutil.rmtree(attachment_temp_dir, ignore_errors=True)
-
-    def _send_via_smtp(self, session: SmtpAccountHandle, recipient: str, *args, **kwargs) -> None:
-        """Worker-thread send for one recipient; records every failure for the row's error details."""
-        try:
-            self._send_via_smtp_attempt(session, recipient, *args, **kwargs)
-        except Exception as exc:
-            if not self._campaign_cancel_event.is_set():
-                session.errors.append((datetime.now().strftime("%H:%M:%S"), recipient, str(exc)))
-                del session.errors[:-200]
-            raise
-
-    def _send_via_smtp_attempt(
-        self,
-        session: SmtpAccountHandle,
-        recipient: str,
-        subject: str,
-        body_text: str,
-        attachment_html: str,
-        attachment_format: str | list[str],
-        file_name_mode: str,
-        file_name_value: str,
-        convert_enabled: bool,
-        already_resolved: bool = False,
-        log_steps: bool = True,
-        *,
-        body_html: str = "",
-    ) -> None:
-        """Runs on the lane's worker thread; must not touch widgets."""
-        if session.halt_reason:
-            raise CampaignBrowserClosedError(session.halt_reason)
-
-        attachment_paths: list[Path] = []
-        attachment_temp_dir: Path | None = None
-        if attachment_html.strip():
-            attachment_temp_dir = Path(tempfile.mkdtemp(prefix="ezymailer-smtp-"))
-            attachment_paths = self._compose_attachment_paths(
-                recipient,
-                subject,
-                attachment_html,
-                attachment_format,
-                file_name_mode,
-                file_name_value,
-                convert_enabled,
-                already_resolved=already_resolved,
-                temp_dir=attachment_temp_dir,
-            )
-        config = self._smtp_campaign_config
-        try:
-            # Second pass only when the reused connection had silently dropped.
-            for attempt in (1, 2):
-                client = session.connection
-                if client is None:
-                    try:
-                        client = smtp_sender.connect(
-                            str(config["host"]),
-                            int(config["port"]),
-                            str(config["security"]),
-                            session.account_email,
-                            session.password,
-                        )
-                    except smtp_sender.SmtpAuthError as exc:
-                        self._halt_smtp_lane(session, "Failed", str(exc))
-                    session.connection = client
-                try:
-                    smtp_sender.send_message(
-                        client,
-                        session.account_email,
-                        recipient,
-                        subject,
-                        body_text,
-                        sender_name=session.sender_name,
-                        html_body=body_html or None,
-                        attachment_paths=attachment_paths,
-                    )
-                    return
-                except Exception as exc:
-                    smtp_sender.close(client)
-                    session.connection = None
-                    if self._is_smtp_sending_limit(exc):
-                        self._halt_smtp_lane(session, "Limit", f"{session.account_email} hit its sending limit: {exc}")
-                    if attempt == 1 and smtp_sender.is_connection_error(exc):
-                        continue
-                    raise
-        finally:
-            if attachment_temp_dir is not None:
-                shutil.rmtree(attachment_temp_dir, ignore_errors=True)
-
-    @staticmethod
-    def _is_smtp_sending_limit(exc: Exception) -> bool:
-        text = str(exc).lower()
-        return "5.4.5" in text or "sending limit" in text or "quota exceeded" in text
-
-    @staticmethod
-    def _halt_smtp_lane(session: SmtpAccountHandle, status: str, reason: str) -> None:
-        """Stop only this credential's lane; the worker treats this error as lane-fatal."""
-        session.halt_reason = reason
-        session.halt_status = status
-        raise CampaignBrowserClosedError(reason)
-
-    def _finish_smtp_lane(self, session: SmtpAccountHandle) -> None:
-        smtp_sender.close(session.connection)
-        session.connection = None
 
     def _connect_gmail_browser(self, playwright, session: BrowserSessionHandle | BrowserTabHandle):
         browser = None
@@ -17243,9 +16644,6 @@ class DashboardPage(QWidget):
             for path_str in self.state.api_json_paths:
                 if path_str not in active_paths:
                     self._add_session_row(self._pending_api_json_row(path_str))
-        if self.state.sending_mode == "SMTP":
-            for index, account in enumerate(self._smtp_accounts, start=1):
-                self._add_session_row(self._smtp_account_row(account, index))
         self._update_sending_mode_lock()
 
     def _refresh_activity(self) -> None:
@@ -17402,9 +16800,6 @@ class DashboardPage(QWidget):
     def _api_account_row(self, account: ApiAccountHandle, index: int) -> QWidget:
         return self._lane_row_widget(account)
 
-    def _smtp_account_row(self, account: SmtpAccountHandle, index: int) -> QWidget:
-        return self._lane_row_widget(account)
-
     def _lane_row_widget(self, row) -> QWidget:
         """One Active Sessions row: status, sent/target, Start/Stop, Try, errors, remove."""
         widget = QFrame()
@@ -17420,12 +16815,7 @@ class DashboardPage(QWidget):
         label = QLabel(name if len(name) <= 25 else name[:22] + "...")
         label.setObjectName("sessionTitleSmall")
         tip = [name]
-        if isinstance(row, SmtpAccountHandle):
-            item = self._smtp_credential_item(row.account_email)
-            fixed_name = str(item.get("sender_name") or "") if item is not None else ""
-            if fixed_name:
-                tip.append(f"Sender name (Auto): {fixed_name}")
-        elif isinstance(row, ApiAccountHandle):
+        if isinstance(row, ApiAccountHandle):
             fixed_name = self.state.api_sender_names.get(row.account_email.lower(), "")
             tip.append(f"Google account name: {row.display_name or '—'}")
             if fixed_name:
@@ -17504,11 +16894,7 @@ class DashboardPage(QWidget):
         remove_button.setObjectName("dangerButton")
         remove_button.setFixedWidth(_scaled_int(24, self._scale))
         remove_button.setStyleSheet("padding: 2px 0px;")
-        if isinstance(row, SmtpAccountHandle):
-            remove_button.setToolTip("Remove this SMTP credential")
-            remove_button.setEnabled(not self._campaign_active)
-            remove_button.clicked.connect(lambda _, e=row.account_email: self._remove_smtp_credential(e))
-        elif isinstance(row, ApiAccountHandle):
+        if isinstance(row, ApiAccountHandle):
             remove_button.setToolTip("Log out this account and remove its saved credential")
             remove_button.setEnabled(not self._campaign_active)
             remove_button.clicked.connect(lambda _, a=row: self._logout_api_account(a))
