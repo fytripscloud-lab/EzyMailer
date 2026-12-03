@@ -1,0 +1,50 @@
+name: Build EzySMTP Windows EXE
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: EzySMTP
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: EzySMTP/requirements.txt
+
+      - name: Build Windows EXE with all requirements
+        shell: cmd
+        env:
+          EZYM_MAILER_API_BASE_URL: http://15.206.161.73:8765
+          EZYM_MAILER_BOOTSTRAP_API: "0"
+        run: build.bat
+
+      - name: Validate EXE and checksum
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\EzySMTP.exe")) {
+            throw "dist\EzySMTP.exe was not generated"
+          }
+          if (-not (Test-Path "dist\EzySMTP.exe.sha256")) {
+            throw "dist\EzySMTP.exe.sha256 was not generated"
+          }
+          Get-Item "dist\EzySMTP.exe" | Format-List Name, Length, LastWriteTime
+          Get-Content "dist\EzySMTP.exe.sha256"
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EzySMTP-Windows-x64
+          path: |
+            EzySMTP/dist/EzySMTP.exe
+            EzySMTP/dist/EzySMTP.exe.sha256
+          if-no-files-found: error
+          retention-days: 30
