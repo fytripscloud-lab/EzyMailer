@@ -21,3 +21,10 @@ css-inline>=0.14.0
 eval-type-backport>=0.2.0; python_version < "3.10"
 pyobjc-framework-Cocoa>=10.3; sys_platform == "darwin"
 pyobjc-framework-WebKit>=10.3; sys_platform == "darwin"
+# Non-macOS attachment-HTML rendering (see _render_html_to_png_via_pymupdf
+# in main.py): macOS uses native WebKit instead (zero extra size, better
+# CSS support), so this is only installed elsewhere. Pinned: pymupdf 2.x
+# bundles onnxruntime/numpy/networkx for unrelated AI features by default,
+# ballooning the install; 1.26.x is the lean, dependency-free PDF/HTML
+# engine this app actually wants.
+pymupdf==1.26.4; sys_platform != "darwin"

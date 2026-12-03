@@ -458,6 +458,82 @@ def _render_html_to_png_via_webkit(html_content: str) -> bytes:
     return _get_webkit_renderer().render_png(html_content)
 
 
+_ATTACHMENT_RENDER_WIDTH = 1440
+_ATTACHMENT_RENDER_MIN_HEIGHT = 600
+_ATTACHMENT_RENDER_MAX_HEIGHT = 5000
+
+
+def _render_html_to_png_via_pymupdf(html_content: str) -> bytes:
+    """Render HTML to PNG bytes using PyMuPDF's Story layout engine.
+
+    The non-macOS counterpart to _render_html_to_png_via_webkit: no browser
+    engine involved (a single ~20MB, dependency-free library), safe to call
+    from any thread (PyMuPDF has no main-thread requirement, unlike WebKit).
+
+    Its HTML/CSS support is a practical subset geared at flowing documents
+    rather than full web-page rendering: headings, paragraphs, tables
+    (including cell borders and backgrounds) and images render correctly,
+    but background colors on plain <div>/<p>/<span> elements are not
+    painted (the text itself still renders — only the fill is missing).
+    Verified directly against this app's actual renderer, not assumed from
+    its docs.
+    """
+    import pymupdf
+
+    html_content = html_content.strip() or "<html><body></body></html>"
+    width = _ATTACHMENT_RENDER_WIDTH
+
+    # First pass: lay out into a tall probe box just to measure how much
+    # height the content actually needs (mirrors the scrollHeight measurement
+    # the WebKit/old Chromium renderers do via JavaScript).
+    probe_height = _ATTACHMENT_RENDER_MAX_HEIGHT * 4
+    probe_story = pymupdf.Story(html=html_content)
+    _, filled = probe_story.place(pymupdf.Rect(0, 0, width, probe_height))
+    measured_height = pymupdf.Rect(filled).height
+    height = max(_ATTACHMENT_RENDER_MIN_HEIGHT, min(int(measured_height) + 40, _ATTACHMENT_RENDER_MAX_HEIGHT))
+
+    # Second pass: lay out again (a Story can only be placed once) into the
+    # actual clamped page size and render it.
+    page_rect = pymupdf.Rect(0, 0, width, height)
+    story = pymupdf.Story(html=html_content)
+    buffer = BytesIO()
+    writer = pymupdf.DocumentWriter(buffer, "")
+    try:
+        device = writer.begin_page(page_rect)
+        story.place(page_rect)
+        story.draw(device)
+        writer.end_page()
+    finally:
+        writer.close()
+
+    doc = pymupdf.open(stream=buffer.getvalue(), filetype="pdf")
+    try:
+        # Render at 2x for crisper text, then downscale to exactly
+        # (width, height) so output size is consistent with the WebKit
+        # renderer regardless of the zoom factor used to rasterize it.
+        pixmap = doc[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+        png_bytes = pixmap.tobytes("png")
+    finally:
+        doc.close()
+
+    from PIL import Image
+
+    with Image.open(BytesIO(png_bytes)) as rendered:
+        if rendered.size != (width, height):
+            resized = rendered.resize((width, height), Image.LANCZOS)
+            out_buffer = BytesIO()
+            resized.save(out_buffer, format="PNG")
+            return out_buffer.getvalue()
+    return png_bytes
+
+
+def _render_html_to_png(html_content: str) -> bytes:
+    """Render HTML to PNG bytes using whichever engine fits this platform."""
+    if _NATIVE_WEBVIEW_AVAILABLE:
+        return _render_html_to_png_via_webkit(html_content)
+    return _render_html_to_png_via_pymupdf(html_content)
+
+
 MAX_BODY_TABS = 50
 MAX_ATTACHMENT_TABS = 50
 MAX_SUBJECTS = 100
@@ -9426,7 +9502,7 @@ class DashboardPage(QWidget):
         from PIL import Image
 
         html_content = html_content.strip() or "<html><body></body></html>"
-        png_bytes = _render_html_to_png_via_webkit(html_content)
+        png_bytes = _render_html_to_png(html_content)
 
         image = Image.open(BytesIO(png_bytes))
         try:
