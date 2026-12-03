@@ -1,10 +1,16 @@
 PySide6>=6.7
 certifi>=2025.1.31
+# PyMySQL, fastapi, uvicorn and PyJWT back the embedded local dev API
+# server (backend/local_api_server.py), imported lazily and only reached
+# when EZYM_MAILER_API_BASE_URL points at localhost -- never true in a
+# shipped build, which always targets the remote API. Kept here so
+# `pip install -r requirements.txt` still supports running the local dev
+# server; the macOS build excludes them (see build-macos.sh) since they
+# are never imported in a normal run of the shipped app.
 PyMySQL>=1.1.1
 fastapi>=0.115.0
 uvicorn>=0.30.0
 PyJWT>=2.9.0
-playwright>=1.51.0
 python-pptx>=1.0.2
 python-docx>=1.1.2
 openpyxl>=3.1.5
@@ -12,7 +18,6 @@ xlrd>=2.0.1
 reportlab>=4.4.3
 Pillow>=11.0.0
 css-inline>=0.14.0
-greenlet>=3.1.1
 eval-type-backport>=0.2.0; python_version < "3.10"
 pyobjc-framework-Cocoa>=10.3; sys_platform == "darwin"
 pyobjc-framework-WebKit>=10.3; sys_platform == "darwin"

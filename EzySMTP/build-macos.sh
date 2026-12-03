@@ -60,18 +60,25 @@ pyinstaller \
   --add-data "$ROOT_DIR/packaging/assets/names.json.gz:assets" \
   --add-data "$ROOT_DIR/packaging/assets/cities.json.gz:assets" \
   --collect-all PIL \
-  --collect-all greenlet \
   --hidden-import PIL.Image \
-  --hidden-import greenlet._greenlet \
-  --hidden-import eval_type_backport \
-  --collect-all playwright \
+  --exclude-module fastapi \
+  --exclude-module starlette \
+  --exclude-module uvicorn \
+  --exclude-module pydantic \
+  --exclude-module pydantic_core \
+  --exclude-module pymysql \
+  --exclude-module jwt \
   "$ROOT_DIR/main.py"
 
-# Chromium is only used for headless HTML-to-image attachment rendering here
-# (no interactive browser automation in EzySMTP); it downloads on first use
-# the same way as EzyMailer, cached under
-# ~/Library/Application Support/EzySMTP. Seal the bundle so Gatekeeper sees a
-# consistent package.
+# HTML-to-image attachment rendering uses native macOS WebKit (WKWebView via
+# pyobjc), not a bundled/downloaded Chromium -- see _render_html_to_jpg and
+# _WebKitHtmlRenderer in main.py. fastapi/starlette/uvicorn/pydantic/PyMySQL/
+# PyJWT only back the embedded local dev API server (backend/
+# local_api_server.py), imported lazily and only reached when
+# EZYM_MAILER_API_BASE_URL points at localhost, which a shipped build never
+# does; excluding them here keeps them (and their own transitive deps, e.g.
+# pydantic's opentelemetry/click pulls) out of the bundle entirely. Seal the
+# bundle so Gatekeeper sees a consistent package.
 codesign --force --deep --sign - "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
