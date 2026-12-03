@@ -1362,7 +1362,6 @@ class AppState:
     delay_type: str = "Fixed"
     email_send_order: str = "Sequential"
     window_send_mode: str = "Parallel"
-    fast_compose: bool = True
     ai_available_models: list[str] = field(default_factory=list)
     auto_delete_sent_emails: bool = True
 
@@ -1388,7 +1387,6 @@ class SmtpAccountHandle:
     tab_count: int = 1
     send_completed: int = 0
     send_total: int = 0
-    fast_compose_sends: int = 0
     sender_name: str = ""
     # Set when the server makes this lane unusable (bad login, daily limit).
     halt_reason: str = ""
@@ -5308,7 +5306,6 @@ class DashboardPage(QWidget):
         self.retry_count = QSpinBox()
         self.retry_enable_checkbox = QCheckBox("Enable")
         self.automatic_send_checkbox = QCheckBox("Automatic (no delay)")
-        self.fast_compose_checkbox = QCheckBox("Reuse one warm Gmail tab (faster, lower CPU)")
         self._campaign_threads: list[QThread] = []
         self._smtp_accounts: list[SmtpAccountHandle] = []
         self._lane_queue: SmtpRecipientQueue | None = None
@@ -5359,8 +5356,8 @@ class DashboardPage(QWidget):
         self.delay_human_radio = QRadioButton("Human-like pattern")
         self.send_seq_radio = QRadioButton("Sequential")
         self.send_rand_radio = QRadioButton("Random shuffle")
-        self.window_parallel_radio = QRadioButton("Parallel (all windows at once)")
-        self.window_sequential_radio = QRadioButton("Sequential (one window at a time)")
+        self.window_parallel_radio = QRadioButton("Parallel (all accounts at once)")
+        self.window_sequential_radio = QRadioButton("Sequential (one account at a time)")
         self._available_ai_models: list[str] = []
         self.window_mode_group = QButtonGroup(self)
         self.delay_type_group = QButtonGroup(self)
@@ -5866,14 +5863,6 @@ class DashboardPage(QWidget):
             "Send the next assigned email immediately; configured delays are ignored"
         )
         form.addRow("Fast sending", self.automatic_send_checkbox)
-        self.fast_compose_checkbox.setChecked(True)
-        self.fast_compose_checkbox.setToolTip(
-            "Open Gmail's inline Compose popup on an already-loaded tab instead of "
-            "reloading the whole Gmail page for every email. Much less CPU and memory "
-            "on low-core machines. Falls back to URL compose automatically if the "
-            "inline Compose form cannot be driven."
-        )
-        form.addRow("Fast compose", self.fast_compose_checkbox)
         delay_row = QHBoxLayout()
         delay_row.addWidget(QLabel("Delay between emails"))
         delay_row.addWidget(self.delay_from)
@@ -5919,14 +5908,14 @@ class DashboardPage(QWidget):
 
         window_mode_row = QHBoxLayout()
         self.window_parallel_radio.setToolTip("Launch and send in parallel")
-        self.window_sequential_radio.setToolTip("Rotate through windows one at a time")
+        self.window_sequential_radio.setToolTip("Rotate through accounts one at a time")
         self.window_mode_group = QButtonGroup(self)
         self.window_mode_group.setExclusive(True)
         for button in (self.window_parallel_radio, self.window_sequential_radio):
             self.window_mode_group.addButton(button)
             window_mode_row.addWidget(button)
         window_mode_row.addStretch()
-        send_layout.addWidget(self._labeled_value_row("Window send mode", self._wrap_layout(window_mode_row)))
+        send_layout.addWidget(self._labeled_value_row("Sending mode", self._wrap_layout(window_mode_row)))
 
         layout.addWidget(send_card)
 
@@ -5990,7 +5979,6 @@ class DashboardPage(QWidget):
         self.delay_to.valueChanged.connect(lambda _value: self._schedule_sending_settings_save())
         self.retry_count.valueChanged.connect(lambda _value: self._schedule_sending_settings_save())
         self.retry_enable_checkbox.toggled.connect(lambda _value: self._schedule_sending_settings_save())
-        self.fast_compose_checkbox.toggled.connect(self._on_fast_compose_toggled)
         self.automatic_send_checkbox.toggled.connect(self._on_automatic_sending_toggled)
         self.delay_type_group.buttonToggled.connect(lambda *_args: self._schedule_sending_settings_save())
         self.send_order_group.buttonToggled.connect(lambda *_args: self._schedule_sending_settings_save())
@@ -6007,10 +5995,6 @@ class DashboardPage(QWidget):
 
     def _on_automatic_sending_toggled(self, _checked: bool) -> None:
         self._sync_automatic_sending_ui()
-        self._schedule_sending_settings_save()
-
-    def _on_fast_compose_toggled(self, checked: bool) -> None:
-        self.state.fast_compose = bool(checked)
         self._schedule_sending_settings_save()
 
     def _sync_automatic_sending_ui(self) -> None:
@@ -6087,7 +6071,6 @@ class DashboardPage(QWidget):
             "delay_type": delay_type,
             "email_send_order": email_send_order,
             "window_send_mode": window_send_mode,
-            "fast_compose": bool(self.fast_compose_checkbox.isChecked()),
             "ai_provider": self.ai_provider_combo.currentText().strip() or "ChatGPT",
             "ai_api_key": self.ai_api_key_input.text(),
             "ai_model": self.ai_model_combo.currentText().strip(),
@@ -6146,7 +6129,6 @@ class DashboardPage(QWidget):
             delay_type = "Auto (system-oriented)"
         email_send_order = str(payload.get("email_send_order") or "Sequential")
         window_send_mode = str(payload.get("window_send_mode") or "Parallel")
-        fast_compose = _as_bool(payload.get("fast_compose"), True)
         ai_provider = str(payload.get("ai_provider") or "ChatGPT")
         ai_api_key = str(payload.get("ai_api_key") or "")
         ai_model = str(payload.get("ai_model") or "")
@@ -6160,7 +6142,6 @@ class DashboardPage(QWidget):
         _block(self.retry_count, lambda: self.retry_count.setValue(retry_count))
         _block(self.retry_enable_checkbox, lambda: self.retry_enable_checkbox.setChecked(retry_enabled))
         _block(self.automatic_send_checkbox, lambda: self.automatic_send_checkbox.setChecked(automatic_no_delay))
-        _block(self.fast_compose_checkbox, lambda: self.fast_compose_checkbox.setChecked(fast_compose))
 
         _block(self.delay_fixed_radio, lambda: self.delay_fixed_radio.setChecked(delay_type == "Fixed"))
         _block(self.delay_random_radio, lambda: self.delay_random_radio.setChecked(delay_type == "Auto (system-oriented)"))
@@ -6187,7 +6168,6 @@ class DashboardPage(QWidget):
         self.state.delay_type = delay_type
         self.state.email_send_order = email_send_order
         self.state.window_send_mode = window_send_mode
-        self.state.fast_compose = fast_compose
         self.state.ai_provider = ai_provider
         self.state.ai_api_key = ai_api_key
         self.state.ai_model = ai_model
@@ -11391,9 +11371,6 @@ class DashboardPage(QWidget):
             bool(getattr(self.state, "automatic_no_delay", False))
         )
         self.automatic_send_checkbox.blockSignals(False)
-        self.fast_compose_checkbox.blockSignals(True)
-        self.fast_compose_checkbox.setChecked(bool(getattr(self.state, "fast_compose", True)))
-        self.fast_compose_checkbox.blockSignals(False)
         self._sync_automatic_sending_ui()
         self.delay_fixed_radio.blockSignals(True)
         self.delay_random_radio.blockSignals(True)
