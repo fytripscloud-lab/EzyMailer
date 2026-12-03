@@ -732,141 +732,6 @@ def _browser_private_flag(browser_name: str) -> str:
     return "--inprivate" if browser_name == "Microsoft Edge" else "--incognito"
 
 
-class BrowserBootstrapWorker(QObject):
-    progress = Signal(str, str, int, int)
-    finished = Signal(bool, str)
-
-    def __init__(self, browser_cache_dir: Path, parent=None):
-        super().__init__(parent)
-        self._browser_cache_dir = browser_cache_dir
-        self.latest_progress: tuple[str, str, int, int] | None = None
-        self.result: tuple[bool, str] | None = None
-        self._state_lock = threading.Lock()
-
-    def _report(self, title: str, subtitle: str, value: int, total: int) -> None:
-        with self._state_lock:
-            self.latest_progress = (title, subtitle, value, total)
-
-    def _finish(self, success: bool, message: str) -> None:
-        with self._state_lock:
-            self.result = (success, message)
-
-    def run(self) -> None:
-        try:
-            self._report(
-                "The app is building",
-                "Checking the local browser cache.",
-                10,
-                100,
-            )
-            self._browser_cache_dir.mkdir(parents=True, exist_ok=True)
-            ensure_external_dependencies(self._report)
-            bundled_browser_dir = _bundled_browser_dir()
-            if bundled_browser_dir is not None:
-                self._report(
-                    "Browser ready",
-                    "Using Chromium included with EzySMTP.",
-                    100,
-                    100,
-                )
-                self._finish(True, "Bundled Chromium runtime ready.")
-                return
-            existing_browser = _cached_browser_binary(self._browser_cache_dir)
-            if existing_browser is not None:
-                self._report(
-                    "Browser ready",
-                    "Using the app-managed Chromium runtime for browser sessions.",
-                    100,
-                    100,
-                )
-                self._finish(True, "Browser runtime already configured.")
-                return
-
-            # Move visibly into the download phase before Playwright resolves
-            # its driver, so a slow CDN/driver startup cannot look hung.
-            self._report(
-                "Downloading Chromium",
-                "Connecting to the Chromium CDN • ETA calculating",
-                15,
-                100,
-            )
-            from playwright._impl._driver import compute_driver_executable, get_driver_env
-
-            driver_executable, driver_cli = compute_driver_executable()
-            self._report(
-                "The app is building",
-                "Additional files are downloading from the CDN.",
-                2,
-                100,
-            )
-            env = os.environ.copy()
-            env.update(get_driver_env())
-            env["PLAYWRIGHT_BROWSERS_PATH"] = str(self._browser_cache_dir)
-            # Keep the first-run browser download on the official Playwright
-            # Chromium CDN instead of relying on an installed system browser.
-            env["PLAYWRIGHT_DOWNLOAD_HOST"] = os.getenv(
-                "EZYM_MAILER_BROWSER_DOWNLOAD_HOST",
-                DEFAULT_BROWSER_DOWNLOAD_HOST,
-            )
-            process = subprocess.Popen(
-                [driver_executable, driver_cli, "install", "chromium"],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            started_at = time.monotonic()
-            expected_bytes = 360 * 1024 * 1024
-            while process.poll() is None:
-                downloaded_bytes = 0
-                try:
-                    for file_path in self._browser_cache_dir.rglob("*"):
-                        if file_path.is_file():
-                            downloaded_bytes += file_path.stat().st_size
-                except OSError:
-                    pass
-
-                elapsed = max(time.monotonic() - started_at, 0.1)
-                speed = downloaded_bytes / elapsed
-                remaining = max(expected_bytes - downloaded_bytes, 0)
-                eta = remaining / speed if speed > 0 else None
-                if eta is None:
-                    eta_text = "calculating ETA"
-                else:
-                    eta_text = f"ETA {int(eta // 60)}m {int(eta % 60):02d}s"
-                # Progress reflects the measured bytes, not a synthetic 20%
-                # offset. Keep a small visible value while the first chunk is
-                # being established.
-                progress = min(98, max(2, int((downloaded_bytes / expected_bytes) * 98)))
-                downloaded_mb = downloaded_bytes / (1024 * 1024)
-                self._report(
-                    "Downloading Chromium",
-                    f"{downloaded_mb:.0f} MB downloaded • {eta_text}",
-                    progress,
-                    100,
-                )
-                time.sleep(0.5)
-
-            if process.returncode != 0:
-                raise RuntimeError("Playwright could not download Chromium.")
-            if _cached_browser_binary(self._browser_cache_dir) is None:
-                raise RuntimeError("The Chromium download completed without a usable browser executable.")
-            self._report(
-                "The app is building",
-                "Automatically configuring the downloaded files.",
-                90,
-                100,
-            )
-            self._report(
-                "Browser ready",
-                "The workspace is ready to use.",
-                100,
-                100,
-            )
-            self._finish(True, "Browser runtime configured.")
-        except Exception as exc:
-            self._finish(False, str(exc))
-
-
 def _scaled_int(value: float, scale: float, minimum: int = 1) -> int:
     return max(minimum, int(round(value * scale)))
 
@@ -1562,12 +1427,9 @@ class AppState:
     auth_token: str = ""
     browser_mode: str = "Incognito"
     email_provider: str = "Gmail"
-    sending_mode: str = "Manual"
+    sending_mode: str = "SMTP"
     api_json_paths: list[str] = field(default_factory=list)
-    smtp_host: str = smtp_sender.DEFAULT_HOST
-    smtp_port: int = smtp_sender.DEFAULT_PORT
-    smtp_security: str = "Auto"
-    # [{"email", "password", "sender_name"}] — stays on this machine only.
+    # [{"email", "password", "host", "port", "security", "sender_name"}] — stays on this machine only.
     smtp_credentials: list[dict[str, object]] = field(default_factory=list)
     smtp_sender_name_mode: str = "Auto"
     smtp_sender_name_custom: str = ""
@@ -1609,6 +1471,7 @@ class AppState:
     auto_delete_sent_emails: bool = True
 
 
+@dataclass
 class SmtpAccountHandle:
     """One SMTP credential, used as its own sending lane (no browser tab)."""
 
@@ -1616,6 +1479,9 @@ class SmtpAccountHandle:
     title: str
     account_email: str
     password: str = field(default="", repr=False)
+    smtp_host: str = smtp_sender.DEFAULT_HOST
+    smtp_port: int = smtp_sender.DEFAULT_PORT
+    smtp_security: str = "Auto"
     mode: str = "SMTP"
     browser_name: str = "SMTP"
     # idle → (queued →) running → done. Stop on the row only pauses a
@@ -2099,7 +1965,6 @@ class CampaignSendWorker(QObject):
             error_message = str(exc)
             self.log.emit(f"[{self._timestamp()}] {self.window_label} failed to read its recipient queue: {error_message}")
         finally:
-            _settle_lane_gmail_pages()
             _LANE_PLAYWRIGHT.enabled = False
             _LANE_PLAYWRIGHT.log = None
             _close_lane_playwright()
@@ -4026,78 +3891,6 @@ class SmtpErrorsDialog(QDialog):
         self.accept()
 
 
-class SmtpConnectionDialog(QDialog):
-    def __init__(self, parent=None, scale: float = 1.0, host: str = "", port: int = 587, security: str = "Auto"):
-        super().__init__(parent)
-        self._scale = scale
-        self.setWindowTitle("SMTP Connection")
-        self.setModal(True)
-        self.setObjectName("outputDialog")
-        self.host_input = QLineEdit(host)
-        self.host_input.setPlaceholderText(smtp_sender.DEFAULT_HOST)
-        self.host_input.setToolTip("SMTP server address, e.g. smtp.gmail.com")
-        self.port_spin = QSpinBox()
-        self.port_spin.setRange(1, 65535)
-        self.port_spin.setValue(int(port))
-        self.port_spin.setToolTip("587 for TLS (STARTTLS), 465 for SSL, 25 for plain")
-        self.security_combo = QComboBox()
-        self.security_combo.addItems(list(smtp_sender.SECURITY_OPTIONS))
-        self.security_combo.setCurrentText(security)
-        self.security_combo.setToolTip("Auto picks by port: 465 → SSL, 587 → TLS, others → TLS when available")
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(_scaled_int(14, self._scale), _scaled_int(14, self._scale), _scaled_int(14, self._scale), _scaled_int(14, self._scale))
-        layout.setSpacing(_scaled_int(10, self._scale))
-
-        card = QFrame()
-        card.setObjectName("dialogCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(_scaled_int(12, self._scale), _scaled_int(12, self._scale), _scaled_int(12, self._scale), _scaled_int(12, self._scale))
-        card_layout.setSpacing(_scaled_int(8, self._scale))
-        title = QLabel("SMTP SERVER")
-        title.setObjectName("sectionTitle")
-        card_layout.addWidget(title)
-        hint = QLabel("Every SMTP credential connects to this server when a campaign starts.")
-        hint.setObjectName("sectionSubtitle")
-        hint.setWordWrap(True)
-        card_layout.addWidget(hint)
-        form = QFormLayout()
-        form.setSpacing(_scaled_int(8, self._scale))
-        form.addRow("Server", self.host_input)
-        form.addRow("Port", self.port_spin)
-        form.addRow("Security", self.security_combo)
-        card_layout.addLayout(form)
-        layout.addWidget(card)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Ok)
-        defaults_button = buttons.addButton("Restore defaults", QDialogButtonBox.ResetRole)
-        defaults_button.setToolTip(f"{smtp_sender.DEFAULT_HOST} • {smtp_sender.DEFAULT_PORT} • Auto")
-        defaults_button.clicked.connect(self._restore_defaults)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.setMinimumWidth(_scaled_int(380, self._scale))
-
-    def _restore_defaults(self) -> None:
-        self.host_input.setText(smtp_sender.DEFAULT_HOST)
-        self.port_spin.setValue(smtp_sender.DEFAULT_PORT)
-        self.security_combo.setCurrentText("Auto")
-
-    def values(self) -> tuple[str, int, str]:
-        return (
-            self.host_input.text().strip() or smtp_sender.DEFAULT_HOST,
-            int(self.port_spin.value()),
-            self.security_combo.currentText(),
-        )
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self.adjustSize()
-        _center_dialog_on_app_window(self)
-
-
 class FileFormatDialog(QDialog):
     def __init__(
         self,
@@ -5536,8 +5329,6 @@ class DashboardPage(QWidget):
         self._scale = scale
         self.session_list = QListWidget()
         self.smtp_section = QWidget()
-        self.smtp_settings_button = QPushButton("⚙")
-        self.smtp_connection_summary = QLabel("")
         self.smtp_upload_button = QPushButton("Upload")
         self.smtp_sample_button = QPushButton("Sample")
         self.smtp_clear_button = QPushButton("Clear")
@@ -5548,6 +5339,7 @@ class DashboardPage(QWidget):
         self._smtp_save_timer = QTimer(self)
         self._smtp_save_timer.setSingleShot(True)
         self._smtp_save_timer.setInterval(400)
+        self._smtp_save_timer.timeout.connect(self._persist_browser_state)
         self.normal_message_button = QPushButton("Plain Text")
         self.html_message_button = QPushButton("HTML Body")
         self.data_summary_labels: dict[str, QLabel] = {}
@@ -5630,8 +5422,6 @@ class DashboardPage(QWidget):
         self._campaign_threads: list[QThread] = []
         self._api_accounts: list[ApiAccountHandle] = []
         self._smtp_accounts: list[SmtpAccountHandle] = []
-        # host/port/security frozen at Start Campaign; workers read only this.
-        self._smtp_campaign_config: dict[str, object] = {}
         self._lane_queue: SmtpRecipientQueue | None = None
         self._lane_task_factory: Callable[[str], dict[str, str]] | None = None
         self._lane_name_pickers: dict[str, "_UniquePicker"] = {}
@@ -5801,7 +5591,6 @@ class DashboardPage(QWidget):
         smtp_section_layout = QVBoxLayout(self.smtp_section)
         smtp_section_layout.setContentsMargins(0, 0, 0, 0)
         smtp_section_layout.setSpacing(_scaled_int(10, self._scale))
-        smtp_section_layout.addWidget(self._build_smtp_connection_card())
         smtp_section_layout.addWidget(self._build_smtp_credentials_card())
 
         sessions_card, sessions_layout = self._card("Active Sessions", "SMTP credentials and their sending progress.")
@@ -5816,53 +5605,6 @@ class DashboardPage(QWidget):
 
         return sidebar
 
-    def _build_smtp_connection_card(self) -> QWidget:
-        card, layout = self._card("")
-        header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("SMTP Connection")
-        title.setObjectName("sectionTitle")
-        header_row.addWidget(title, 1)
-        self.smtp_settings_button.setObjectName("secondaryButton")
-        self.smtp_settings_button.setFixedWidth(_scaled_int(30, self._scale))
-        self.smtp_settings_button.setToolTip("SMTP server, port and security")
-        self.smtp_settings_button.setCursor(Qt.PointingHandCursor)
-        self.smtp_settings_button.clicked.connect(self._open_smtp_connection_settings)
-        header_row.addWidget(self.smtp_settings_button, 0, Qt.AlignTop)
-        layout.addLayout(header_row)
-        self.smtp_connection_summary.setObjectName("sectionSubtitle")
-        self.smtp_connection_summary.setWordWrap(True)
-        layout.addWidget(self.smtp_connection_summary)
-        self._smtp_save_timer.timeout.connect(self._persist_browser_state)
-        self._refresh_smtp_connection_summary()
-        return card
-
-    def _refresh_smtp_connection_summary(self) -> None:
-        self.smtp_connection_summary.setText(
-            f"{self.state.smtp_host}:{self.state.smtp_port} • {self.state.smtp_security}"
-        )
-
-    def _open_smtp_connection_settings(self) -> None:
-        if self._campaign_active:
-            self.notify("Wait for the campaign to finish before changing the SMTP server")
-            return
-        dialog = SmtpConnectionDialog(
-            self,
-            scale=self._scale,
-            host=self.state.smtp_host,
-            port=int(self.state.smtp_port),
-            security=self.state.smtp_security,
-        )
-        if dialog.exec() != QDialog.Accepted:
-            return
-        host, port, security = dialog.values()
-        if (host, port, security) == (self.state.smtp_host, int(self.state.smtp_port), self.state.smtp_security):
-            return
-        self.state.smtp_host, self.state.smtp_port, self.state.smtp_security = host, port, security
-        self._refresh_smtp_connection_summary()
-        self._persist_browser_state()
-        self._log_action(f"SMTP server set to {host}:{port} ({security})")
-
     def _build_smtp_credentials_card(self) -> QWidget:
         card, layout = self._card("")
         header_row = QHBoxLayout()
@@ -5872,7 +5614,7 @@ class DashboardPage(QWidget):
         header_row.addWidget(title, 1)
         self.smtp_sample_button.setFlat(True)
         self.smtp_sample_button.setCursor(Qt.PointingHandCursor)
-        self.smtp_sample_button.setToolTip("Download a sample CSV showing the upload format (email, password)")
+        self.smtp_sample_button.setToolTip("Download a sample CSV: email, password, host, port, security")
         self.smtp_sample_button.setStyleSheet(
             "QPushButton { background: transparent; border: none; padding: 0 2px; color: #4fa3ff; text-decoration: underline; }"
             "QPushButton:hover { color: #7cbcff; }"
@@ -5885,7 +5627,10 @@ class DashboardPage(QWidget):
 
         buttons_row = QHBoxLayout()
         self.smtp_upload_button.setObjectName("secondaryButton")
-        self.smtp_upload_button.setToolTip("Upload CSV or Excel (.xlsx, .xls) files with Email and Password columns")
+        self.smtp_upload_button.setToolTip(
+            f"Upload CSV or Excel (.xlsx, .xls) files with Email, Password, Host, Port, Security columns — "
+            f"up to {smtp_sender.MAX_SMTP_ACCOUNTS} accounts total, any domain"
+        )
         self.smtp_upload_button.clicked.connect(lambda: self._upload_smtp_credentials())
         self._apply_button_icon(self.smtp_upload_button, QStyle.SP_DialogOpenButton)
         self.smtp_clear_button.setObjectName("secondaryButton")
@@ -6721,22 +6466,12 @@ class DashboardPage(QWidget):
         layout = QVBoxLayout(page)
         layout.setSpacing(_scaled_int(10, self._scale))
 
-        header = self._section_title("CAMPAIGN SENDING CONTROL", "Send emails from all open Gmail windows.")
+        header = self._section_title("CAMPAIGN SENDING CONTROL", "Send emails using your uploaded SMTP credentials.")
         layout.addWidget(header)
 
-        controls_card, controls_layout = self._card("Active Gmail Windows")
+        controls_card, controls_layout = self._card("Campaign Controls")
         windows_row = QHBoxLayout()
-        windows_row.addWidget(QLabel("Active Gmail Windows:"))
-        self.active_windows_value.setObjectName("windowPill")
-        self.active_windows_value.setToolTip("Count of active browser windows")
-        windows_row.addWidget(self.active_windows_value)
         windows_row.addStretch()
-        refresh_button = QPushButton("Refresh")
-        refresh_button.setObjectName("secondaryButton")
-        refresh_button.clicked.connect(lambda: self._log_action("Refreshed active Gmail windows"))
-        refresh_button.setToolTip("Refresh the active Gmail window count")
-        self._apply_button_icon(refresh_button, QStyle.SP_BrowserReload)
-        windows_row.addWidget(refresh_button)
         self.campaign_reset_all_button.setObjectName("secondaryButton")
         self.campaign_reset_all_button.clicked.connect(self._reset_campaign_form_state)
         self.campaign_reset_all_button.setToolTip("Clear recipient data, subject/body, and attachment content")
@@ -8437,9 +8172,6 @@ class DashboardPage(QWidget):
 
     def _current_browser_state_payload(self) -> dict[str, object]:
         return {
-            "smtp_host": self.state.smtp_host,
-            "smtp_port": int(self.state.smtp_port),
-            "smtp_security": self.state.smtp_security,
             "smtp_credentials": [dict(item) for item in self.state.smtp_credentials],
             "smtp_sender_name_mode": self.state.smtp_sender_name_mode,
             "smtp_sender_name_custom": self.state.smtp_sender_name_custom,
@@ -8451,13 +8183,12 @@ class DashboardPage(QWidget):
         self._apply_sending_mode_visibility()
 
     def _apply_smtp_state_payload(self, payload: dict[str, object]) -> None:
-        self.state.smtp_host = str(payload.get("smtp_host") or smtp_sender.DEFAULT_HOST).strip() or smtp_sender.DEFAULT_HOST
-        try:
-            self.state.smtp_port = max(1, min(65535, int(payload.get("smtp_port") or smtp_sender.DEFAULT_PORT)))
-        except Exception:
-            self.state.smtp_port = smtp_sender.DEFAULT_PORT
-        security = str(payload.get("smtp_security") or "Auto")
-        self.state.smtp_security = security if security in smtp_sender.SECURITY_OPTIONS else "Auto"
+        # Credentials saved before the per-account server redesign have no
+        # host/port/security of their own — fall back to whatever single
+        # server used to be set for all of them.
+        legacy_host = str(payload.get("smtp_host") or smtp_sender.DEFAULT_HOST).strip() or smtp_sender.DEFAULT_HOST
+        legacy_port = smtp_sender.normalize_port(payload.get("smtp_port"), smtp_sender.DEFAULT_PORT)
+        legacy_security = smtp_sender.normalize_security(payload.get("smtp_security"))
         name_mode = str(payload.get("smtp_sender_name_mode") or "Auto")
         self.state.smtp_sender_name_mode = name_mode if name_mode in smtp_sender.SENDER_NAME_OPTIONS else "Auto"
         self.state.smtp_sender_name_custom = str(payload.get("smtp_sender_name_custom") or "")
@@ -8483,12 +8214,15 @@ class DashboardPage(QWidget):
             {
                 "email": str(item.get("email") or "").strip(),
                 "password": str(item.get("password") or ""),
+                "host": str(item.get("host") or legacy_host).strip() or legacy_host,
+                "port": smtp_sender.normalize_port(item.get("port"), legacy_port),
+                "security": smtp_sender.normalize_security(item.get("security") or legacy_security),
                 # Fixed name for the "Auto" sender-name option, assigned on first send.
                 "sender_name": str(item.get("sender_name") or ""),
             }
             for item in (raw_credentials if isinstance(raw_credentials, list) else [])
             if isinstance(item, dict) and str(item.get("email") or "").strip() and item.get("password")
-        ]
+        ][: smtp_sender.MAX_SMTP_ACCOUNTS]
         self._rebuild_smtp_accounts()
         widgets = (
             self.smtp_sender_name_combo,
@@ -8502,8 +8236,8 @@ class DashboardPage(QWidget):
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
-        self._refresh_smtp_connection_summary()
         self._refresh_smtp_section()
+        self._refresh_sessions()
 
     def _smtp_settings_changed(self, *_args) -> None:
         self.state.smtp_sender_name_mode = self.smtp_sender_name_combo.currentText()
@@ -8554,7 +8288,9 @@ class DashboardPage(QWidget):
         if count:
             noun = "credential" if count == 1 else "credentials"
             capacity = count * int(self.state.sender_limit)
-            self.smtp_capacity_label.setText(f"{count} {noun} • up to {capacity} emails")
+            self.smtp_capacity_label.setText(
+                f"{count}/{smtp_sender.MAX_SMTP_ACCOUNTS} {noun} • up to {capacity} emails"
+            )
         self.smtp_capacity_label.setVisible(bool(count))
         self.smtp_clear_button.setEnabled(bool(count) and not self._campaign_active)
         self.smtp_sender_name_input.setVisible(self.state.smtp_sender_name_mode == "Custom")
@@ -8569,6 +8305,9 @@ class DashboardPage(QWidget):
             if account is None:
                 account = SmtpAccountHandle(session_id=f"smtp:{uuid.uuid4().hex[:10]}", title=email, account_email=email)
             account.password = str(item["password"])
+            account.smtp_host = str(item.get("host") or smtp_sender.DEFAULT_HOST)
+            account.smtp_port = smtp_sender.normalize_port(item.get("port"), smtp_sender.DEFAULT_PORT)
+            account.smtp_security = smtp_sender.normalize_security(item.get("security"))
             accounts.append(account)
         self._smtp_accounts = accounts
 
@@ -8582,7 +8321,7 @@ class DashboardPage(QWidget):
         if not file_paths:
             return
         index = {str(item["email"]).lower(): item for item in self.state.smtp_credentials}
-        added = updated = 0
+        added = updated = skipped_limit = 0
         for file_name in file_paths:
             path = Path(file_name)
             try:
@@ -8592,24 +8331,45 @@ class DashboardPage(QWidget):
                 continue
             if not parsed:
                 self._log_action(f"No email + password rows found in {path.name}")
-            for email, password in parsed:
+            for record in parsed:
+                email = str(record["email"])
                 current = index.get(email.lower())
                 if current is None:
-                    current = {"email": email, "password": password, "sender_name": ""}
+                    if len(self.state.smtp_credentials) >= smtp_sender.MAX_SMTP_ACCOUNTS:
+                        skipped_limit += 1
+                        continue
+                    current = {
+                        "email": email,
+                        "password": record["password"],
+                        "host": record["host"],
+                        "port": record["port"],
+                        "security": record["security"],
+                        "sender_name": "",
+                    }
                     self.state.smtp_credentials.append(current)
                     index[email.lower()] = current
                     added += 1
-                elif current["password"] != password:
-                    current["password"] = password
-                    updated += 1
+                else:
+                    changed = False
+                    for key in ("password", "host", "port", "security"):
+                        if current.get(key) != record[key]:
+                            current[key] = record[key]
+                            changed = True
+                    if changed:
+                        updated += 1
         if not (added or updated):
-            self.notify("No new SMTP credentials found — use the Sample file's Email, Password columns")
+            if skipped_limit:
+                self.notify(f"Reached the {smtp_sender.MAX_SMTP_ACCOUNTS}-account limit — {skipped_limit} row(s) skipped")
+            else:
+                self.notify("No new SMTP credentials found — use the Sample file's columns")
             return
         self._rebuild_smtp_accounts()
         self._refresh_smtp_section()
         self._refresh_sessions()
         self._persist_browser_state()
         message = f"Added {added} SMTP credential(s)" + (f", updated {updated}" if updated else "")
+        if skipped_limit:
+            message += f", {skipped_limit} skipped ({smtp_sender.MAX_SMTP_ACCOUNTS}-account limit reached)"
         self._log_action(message)
         self.notify(message)
 
@@ -8795,7 +8555,7 @@ class DashboardPage(QWidget):
                 temp_dir=temp_dir,
             )
 
-        host, port, security = self.state.smtp_host, int(self.state.smtp_port), self.state.smtp_security
+        host, port, security = row.smtp_host, int(row.smtp_port), row.smtp_security
         email, password = row.account_email, row.password
 
         def send() -> str:
@@ -9063,7 +8823,6 @@ class DashboardPage(QWidget):
         self.campaign_reset_all_button.setEnabled(not runtime_busy)
         for control in (
             self.sender_limit,
-            self.smtp_settings_button,
             self.smtp_upload_button,
             self.smtp_limit_spin,
             self.smtp_sender_name_combo,
@@ -9556,10 +9315,7 @@ class DashboardPage(QWidget):
         if not self._begin_queue_campaign(payload):
             return
         if self.state.sending_mode == "SMTP":
-            self._log_action(
-                f"SMTP campaign via {self.state.smtp_host}:{self.state.smtp_port} "
-                f"({self.state.smtp_security}) using {len(rows)} credential(s)"
-            )
+            self._log_action(f"SMTP campaign started using {len(rows)} credential(s)")
         else:
             self._log_action(f"Campaign started on {len(rows)} {self.state.sending_mode} session(s)")
         if self.state.window_send_mode == "Sequential":
@@ -9640,11 +9396,6 @@ class DashboardPage(QWidget):
         self._lane_task_factory = self._campaign_task_factory(
             subject_template, body_template, attachment_html, attachment_formats, file_name_value, body_html_template
         )
-        self._smtp_campaign_config = {
-            "host": self.state.smtp_host,
-            "port": int(self.state.smtp_port),
-            "security": self.state.smtp_security,
-        }
         # Shared by every row of this campaign so rows get different names.
         self._lane_name_pickers = self._build_campaign_unique_pickers()
         self._lane_taken_names = self._taken_sender_names()
@@ -10137,7 +9888,6 @@ class DashboardPage(QWidget):
                 already_resolved=already_resolved,
                 temp_dir=attachment_temp_dir,
             )
-        config = self._smtp_campaign_config
         try:
             # Second pass only when the reused connection had silently dropped.
             for attempt in (1, 2):
@@ -10145,9 +9895,9 @@ class DashboardPage(QWidget):
                 if client is None:
                     try:
                         client = smtp_sender.connect(
-                            str(config["host"]),
-                            int(config["port"]),
-                            str(config["security"]),
+                            session.smtp_host,
+                            int(session.smtp_port),
+                            session.smtp_security,
                             session.account_email,
                             session.password,
                         )
@@ -11915,6 +11665,8 @@ class DashboardPage(QWidget):
         fixed_name = str(item.get("sender_name") or "") if item is not None else ""
         if fixed_name:
             tip.append(f"Sender name (Auto): {fixed_name}")
+        if isinstance(row, SmtpAccountHandle):
+            tip.append(f"Server: {row.smtp_host}:{row.smtp_port} ({row.smtp_security})")
         label.setToolTip("\n".join(tip))
 
         status = self._lane_status(row)
@@ -12049,10 +11801,6 @@ class MainWindow(QMainWindow):
         self._toasts = []
         self._pending_launch_target = 0
         self._last_login_username = ""
-        self._browser_bootstrap_thread: QThread | None = None
-        self._browser_bootstrap_worker: BrowserBootstrapWorker | None = None
-        self._browser_bootstrap_timer: QTimer | None = None
-        self._browser_bootstrap_running = False
         self._session_check_token_in_flight: str | None = None
         self.session_check_finished.connect(self._on_active_login_session_checked)
         self._session_check_timer = QTimer(self)
@@ -12155,16 +11903,6 @@ class MainWindow(QMainWindow):
         self.launch_loader.raise_()
         self.launch_loader.activateWindow()
 
-    def show_bootstrap_loader(self, title: str, subtitle: str) -> None:
-        # This is a visual progress overlay, not a modal dialog. Application
-        # modality can leave the parent disabled after the overlay closes.
-        self.launch_loader.setWindowModality(Qt.NonModal)
-        self.launch_loader.setModal(False)
-        self.launch_loader.set_busy(title, subtitle, status_prefix="Configuring")
-        self.launch_loader.show()
-        self.launch_loader.raise_()
-        self.launch_loader.activateWindow()
-
     def hide_launch_loader(self) -> None:
         self.launch_loader.setWindowModality(Qt.NonModal)
         self.launch_loader.setModal(False)
@@ -12175,99 +11913,10 @@ class MainWindow(QMainWindow):
         self.setEnabled(True)
         self.activateWindow()
 
-    def _start_windows_browser_bootstrap(self) -> None:
-        if self._browser_bootstrap_running:
-            return
-
-        browser_cache_dir = _browser_cache_dir()
-        self._browser_bootstrap_running = True
-        self.show_bootstrap_loader(
-            "Preparing browser and app dependencies",
-            "Checking the local runtime before the workspace opens.",
-        )
-        self.launch_loader.set_message(
-            "Downloading Chromium",
-            "Starting the one-time Chromium CDN download • ETA calculating",
-            status_prefix="Downloading",
-        )
-        self.launch_loader.set_progress(2, 100, status_prefix="Downloading")
-
-        # Do not call _log_action here: it records to the remote activity API
-        # synchronously and can block the GUI before the downloader starts.
-        self.state.activity_log.append("Preparing browser dependencies after login")
-        self.dashboard_page._refresh_activity()
-
-        worker = BrowserBootstrapWorker(browser_cache_dir)
-        thread = threading.Thread(
-            target=worker.run,
-            name="ezymailer-browser-bootstrap",
-            daemon=True,
-        )
-        self._browser_bootstrap_thread = thread
-        self._browser_bootstrap_worker = worker
-        self._browser_bootstrap_timer = QTimer(self)
-        self._browser_bootstrap_timer.setInterval(250)
-        self._browser_bootstrap_timer.timeout.connect(self._poll_browser_bootstrap)
-        self._browser_bootstrap_timer.start()
-        # Give the loader one event-loop tick to paint before network I/O.
-        QTimer.singleShot(500, thread.start)
-
-    def _poll_browser_bootstrap(self) -> None:
-        worker = self._browser_bootstrap_worker
-        if worker is None:
-            return
-        with worker._state_lock:
-            progress = worker.latest_progress
-            result = worker.result
-        if progress is not None:
-            self._update_browser_bootstrap_message(*progress)
-        if result is not None:
-            if self._browser_bootstrap_timer is not None:
-                self._browser_bootstrap_timer.stop()
-                self._browser_bootstrap_timer.deleteLater()
-                self._browser_bootstrap_timer = None
-            self._finish_windows_browser_bootstrap(*result)
-
-    def _update_browser_bootstrap_message(self, title: str, subtitle: str, value: int, total: int) -> None:
-        if self.launch_loader.isVisible():
-            self.launch_loader.set_message(title, subtitle, status_prefix="Configuring")
-            self.launch_loader.set_progress(value, total, status_prefix="Configuring")
-            if value >= total and title in {"Browser ready", "Dependencies already ready"}:
-                # Close synchronously from the GUI timer that received the
-                # ready state. A deferred callback can be overwritten by the
-                # loader's animation timer and leave the ready screen open.
-                self.hide_launch_loader()
-
-    def _finish_windows_browser_bootstrap(self, success: bool, message: str) -> None:
-        if not self._browser_bootstrap_running and self._browser_bootstrap_worker is None:
-            return
-        self._browser_bootstrap_running = False
-        self._browser_bootstrap_worker = None
-        self._browser_bootstrap_thread = None
-
-        browser_binary = self._browser_binary()
-        if success and browser_binary is not None:
-            if self.launch_loader.isVisible():
-                self.launch_loader.set_message(
-                    "Additional files configured",
-                    "The app finished preparing its browser runtime.",
-                    status_prefix="Done",
-                )
-                self.launch_loader.set_progress(100, 100, status_prefix="Done")
-            self.show_toast("Browser runtime ready", "success")
-            QTimer.singleShot(100, self.hide_launch_loader)
-            return
-
-        self.hide_launch_loader()
-        warning_message = message or "Unable to auto-configure the browser runtime."
-        print(f"Browser runtime bootstrap failed: {warning_message}")
-        self.show_toast("Browser runtime setup needs attention", "warning")
-        QMessageBox.warning(
-            self,
-            "Browser runtime setup",
-            "The app could not auto-configure the browser runtime on this device.\n\n"
-            "The login screen is still available, but campaign browser automation may require the bundled Chromium runtime to finish downloading.",
-        )
+    # EzySMTP has no interactive browser automation: the only Chromium use is
+    # headless, on-demand HTML->image rendering for generated attachments
+    # (see _render_html_to_jpg), which lazily downloads/launches it itself
+    # the first time it's actually needed. No eager bootstrap-at-login step.
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -12976,7 +12625,6 @@ class MainWindow(QMainWindow):
         self.dashboard_page._log_action("User authenticated")
         self.show_toast("Signed in successfully", "success")
         self._session_check_timer.start()
-        QTimer.singleShot(150, self._start_windows_browser_bootstrap)
 
     def _check_active_login_session(self) -> None:
         if not self.state.logged_in or not self.state.auth_token:
