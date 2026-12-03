@@ -14,7 +14,6 @@ import platform
 import random
 import time
 import secrets
-import subprocess
 import shutil
 import ssl
 import sqlite3
@@ -24,7 +23,6 @@ import select
 import string
 import threading
 import concurrent.futures
-import contextlib
 import uuid
 import certifi
 import xml.etree.ElementTree
@@ -133,13 +131,333 @@ IS_WINDOWS = sys.platform.startswith("win")
 try:
     if IS_MAC:
         import objc
-        from Cocoa import NSViewWidthSizable, NSViewHeightSizable
-        from WebKit import WKWebView
+        from Cocoa import (
+            NSViewWidthSizable,
+            NSViewHeightSizable,
+            NSObject,
+            NSMakeRect,
+            NSBackingStoreBuffered,
+            NSBitmapImageRep,
+            NSBitmapImageFileTypePNG,
+        )
+        try:
+            from Cocoa import NSWindowStyleMaskBorderless
+        except ImportError:  # pragma: no cover - very old pyobjc
+            NSWindowStyleMaskBorderless = 0
+        from Cocoa import NSWindow
+        from WebKit import WKWebView, WKWebViewConfiguration, WKSnapshotConfiguration
         _NATIVE_WEBVIEW_AVAILABLE = True
     else:
         _NATIVE_WEBVIEW_AVAILABLE = False
 except Exception:
     _NATIVE_WEBVIEW_AVAILABLE = False
+
+
+# ---------------------------------------------------------------------------
+# Attachment HTML -> JPEG rendering via native WebKit (macOS only).
+#
+# This replaces the old Chromium/Playwright-driven renderer that used to
+# back _render_html_to_jpg. WKWebView and every other Cocoa/AppKit object
+# may only be touched on the main thread, but attachment rendering is
+# called from background QThreads (campaign sending lanes) that need the
+# finished JPEG back synchronously before they can send the next email.
+#
+# _WebKitHtmlRenderer bridges that gap: the calling (background) thread
+# emits a Qt signal connected with Qt.QueuedConnection — which only
+# *schedules* a call on the main thread's event loop, it does not block
+# until that call returns — and then sleeps on a threading.Event with a
+# hard timeout. The main thread's own Qt event loop keeps running while
+# the worker sleeps, so it can keep servicing WebKit's async
+# navigation/JS/snapshot completion callbacks; once the PNG is ready (or
+# an error occurs) the main thread sets the event and the worker wakes up.
+# A BlockingQueuedConnection would be the wrong primitive here: it only
+# blocks until the slot *function* returns, not until the async WebKit
+# chain it kicks off actually finishes.
+#
+# One WKWebView is created lazily and reused across renders (creating one
+# is comparatively expensive). Access to it is fully serialized with a
+# lock so two campaign lanes rendering attachments at the same time can
+# never drive it concurrently, and every job carries a generation marker
+# so a stray late callback from an abandoned (timed-out) render can never
+# be mistaken for a later job's result.
+# ---------------------------------------------------------------------------
+_WEBKIT_RENDER_TIMEOUT_SECONDS = 40.0
+
+
+class _WebKitRenderError(RuntimeError):
+    """Raised when the native WebKit renderer fails or times out."""
+
+
+if _NATIVE_WEBVIEW_AVAILABLE:
+
+    class _WebKitNavigationDelegate(NSObject):
+        """Forwards WKNavigationDelegate callbacks to a plain Python callable.
+
+        pyobjc lets an NSObject subclass implement Objective-C protocol
+        methods as ordinary underscore-named Python methods — no formal
+        protocol declaration is required for WebKit to call them.
+        """
+
+        def init(self):
+            self = objc.super(_WebKitNavigationDelegate, self).init()
+            if self is None:
+                return None
+            self.on_finished = None
+            return self
+
+        def webView_didFinishNavigation_(self, webView, navigation):
+            callback = self.on_finished
+            if callback is not None:
+                callback(None)
+
+        def webView_didFailNavigation_withError_(self, webView, navigation, error):
+            callback = self.on_finished
+            if callback is not None:
+                callback(error)
+
+        def webView_didFailProvisionalNavigation_withError_(self, webView, navigation, error):
+            callback = self.on_finished
+            if callback is not None:
+                callback(error)
+
+    class _WebKitHtmlRenderer(QObject):
+        _render_requested = Signal(object)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._web_view = None
+            self._window = None
+            self._nav_delegate = None
+            self._current_job: dict | None = None
+            self._call_lock = threading.Lock()
+            self._render_requested.connect(self._on_render_requested, Qt.QueuedConnection)
+
+        # -- called from any thread -------------------------------------------------
+        def render_png(self, html_content: str, timeout: float = _WEBKIT_RENDER_TIMEOUT_SECONDS) -> bytes:
+            """Render HTML to PNG bytes. Safe to call from a background thread.
+
+            Blocks the calling thread (not the main/UI thread) until the
+            render completes, fails, or `timeout` seconds elapse — never
+            longer, so a stuck native render can never hang a campaign lane.
+            """
+            with self._call_lock:
+                job = {
+                    "html": html_content,
+                    "event": threading.Event(),
+                    "png": None,
+                    "error": None,
+                }
+                self._render_requested.emit(job)
+                if not job["event"].wait(timeout):
+                    raise _WebKitRenderError(
+                        f"Native WebKit rendering timed out after {timeout:.0f}s."
+                    )
+                if job["error"] is not None:
+                    raise _WebKitRenderError(f"Native WebKit rendering failed: {job['error']}")
+                if not job["png"]:
+                    raise _WebKitRenderError("Native WebKit rendering produced no image data.")
+                return job["png"]
+
+        # -- everything below only ever runs on the main thread ----------------------
+        def _ensure_view(self) -> None:
+            # NOTE on resource blocking: the previous Playwright renderer
+            # aborted every non-data: image/media/font/stylesheet/xhr/fetch/
+            # script request so only inline/data-URI content rendered. The
+            # one WKWebView-supported way to do the equivalent is a
+            # WKContentRuleList, which only takes effect once its JSON rules
+            # are compiled by WKContentRuleListStore — an async, callback-
+            # based step itself (same shape as everything else here), which
+            # would mean blocking renders on a second async bootstrap before
+            # the renderer is usable at all. Attachment HTML in this app is
+            # always inline/self-contained (user-authored content with
+            # data-URI images), never remote-resource HTML, so skipping this
+            # trades a real but currently-unneeded protection for
+            # significantly less startup complexity. Revisit with a
+            # WKContentRuleList (compiled once, cached, added to the shared
+            # WKWebViewConfiguration's userContentController) if attachment
+            # HTML ever needs to render untrusted/remote content.
+            if self._web_view is not None:
+                return
+            rect = NSMakeRect(0, 0, 1440, 900)
+            window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                rect, NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False
+            )
+            window.setReleasedWhenClosed_(False)
+            # Keep it off-screen and never order it front — this view is only
+            # ever used to render into an offscreen bitmap, never shown.
+            window.setFrameOrigin_((-20000, -20000))
+            configuration = WKWebViewConfiguration.alloc().init()
+            web_view = WKWebView.alloc().initWithFrame_configuration_(rect, configuration)
+            delegate = _WebKitNavigationDelegate.alloc().init()
+            web_view.setNavigationDelegate_(delegate)
+            window.setContentView_(web_view)
+            self._window = window
+            self._web_view = web_view
+            self._nav_delegate = delegate
+
+        def _fail_job(self, job: dict, message: str) -> None:
+            if job is not self._current_job:
+                return
+            job["error"] = message
+            job["event"].set()
+            self._current_job = None
+
+        def _on_render_requested(self, job: dict) -> None:
+            try:
+                self._ensure_view()
+            except Exception as exc:
+                job["error"] = str(exc)
+                job["event"].set()
+                return
+
+            self._current_job = job
+
+            def on_nav_finished(error: object) -> None:
+                if job is not self._current_job:
+                    return
+                if error is not None:
+                    self._fail_job(job, f"navigation error: {error}")
+                    return
+                # Give data: URI images/fonts/CSS a moment to finish decoding
+                # and laying out after didFinishNavigation fires, mirroring
+                # the previous Playwright renderer's post-load settle wait.
+                QTimer.singleShot(300, lambda: self._measure_and_snapshot(job))
+
+            self._nav_delegate.on_finished = on_nav_finished
+            try:
+                self._web_view.loadHTMLString_baseURL_(job["html"] or "", None)
+            except Exception as exc:
+                self._fail_job(job, str(exc))
+
+        def _measure_and_snapshot(self, job: dict) -> None:
+            if job is not self._current_job:
+                return
+            measure_js = (
+                "JSON.stringify({"
+                "w: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth, window.innerWidth),"
+                "h: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, window.innerHeight)"
+                "});"
+            )
+
+            def handler(result: object, error: object) -> None:
+                if job is not self._current_job:
+                    return
+                if error is not None or result is None:
+                    self._fail_job(job, f"measuring content size failed: {error}")
+                    return
+                try:
+                    measured = json.loads(str(result))
+                    width = max(800, min(int(measured["w"]) + 40, 2400))
+                    height = max(600, min(int(measured["h"]) + 40, 5000))
+                except Exception as exc:
+                    self._fail_job(job, f"could not parse measured content size: {exc}")
+                    return
+                self._resize_and_snapshot(job, width, height)
+
+            try:
+                self._web_view.evaluateJavaScript_completionHandler_(measure_js, handler)
+            except Exception as exc:
+                self._fail_job(job, str(exc))
+
+        def _resize_and_snapshot(self, job: dict, width: int, height: int) -> None:
+            if job is not self._current_job:
+                return
+            frame = NSMakeRect(0, 0, width, height)
+            self._web_view.setFrame_(frame)
+            self._window.setContentSize_((width, height))
+            snapshot_config = WKSnapshotConfiguration.alloc().init()
+            snapshot_config.setRect_(frame)
+
+            def take_snapshot() -> None:
+                if job is not self._current_job:
+                    return
+
+                def snapshot_handler(image: object, error: object) -> None:
+                    if job is not self._current_job:
+                        return
+                    if error is not None or image is None:
+                        self._fail_job(job, f"snapshot failed: {error}")
+                        return
+                    try:
+                        job["png"] = self._nsimage_to_png(image, width, height)
+                    except Exception as exc:
+                        self._fail_job(job, f"PNG conversion failed: {exc}")
+                        return
+                    job["event"].set()
+                    self._current_job = None
+
+                try:
+                    self._web_view.takeSnapshotWithConfiguration_completionHandler_(
+                        snapshot_config, snapshot_handler
+                    )
+                except Exception as exc:
+                    self._fail_job(job, str(exc))
+
+            # A short settle delay after resizing, mirroring the previous
+            # Playwright renderer's wait after set_viewport_size before the
+            # screenshot, so layout has finished reflowing at the new size.
+            QTimer.singleShot(250, take_snapshot)
+
+        @staticmethod
+        def _nsimage_to_png(ns_image: object, target_width: int, target_height: int) -> bytes:
+            tiff_data = ns_image.TIFFRepresentation()
+            bitmap = NSBitmapImageRep.imageRepWithData_(tiff_data)
+            png_data = bitmap.representationUsingType_properties_(NSBitmapImageFileTypePNG, None)
+            png_bytes = bytes(png_data)
+            # WKWebView's snapshot renders at the display's backing scale
+            # factor (2x pixels-per-point on Retina screens), not 1 image
+            # pixel per CSS pixel like the old Chromium renderer
+            # (device_scale_factor=1). Downscale back to the exact
+            # width/height the layout was measured and clamped to, so
+            # output size stays equivalent regardless of the machine's
+            # display.
+            from PIL import Image
+
+            with Image.open(BytesIO(png_bytes)) as rendered:
+                if rendered.size != (target_width, target_height):
+                    resized = rendered.resize((target_width, target_height), Image.LANCZOS)
+                    buffer = BytesIO()
+                    resized.save(buffer, format="PNG")
+                    return buffer.getvalue()
+            return png_bytes
+
+
+_webkit_renderer_singleton: "_WebKitHtmlRenderer | None" = None
+_webkit_renderer_singleton_lock = threading.Lock()
+
+
+def _get_webkit_renderer() -> "_WebKitHtmlRenderer":
+    """Return the process-wide WebKit renderer, created on first use.
+
+    Thread-safe to call from any thread. The renderer QObject is moved to
+    the main/UI thread right after construction (regardless of which
+    thread created it) so its queued-connection slot always runs there,
+    where every Cocoa/WebKit call is required to happen.
+    """
+    global _webkit_renderer_singleton
+    with _webkit_renderer_singleton_lock:
+        if _webkit_renderer_singleton is None:
+            renderer = _WebKitHtmlRenderer()
+            app = QApplication.instance()
+            if app is not None:
+                renderer.moveToThread(app.thread())
+            _webkit_renderer_singleton = renderer
+        return _webkit_renderer_singleton
+
+
+def _render_html_to_png_via_webkit(html_content: str) -> bytes:
+    """Render HTML to PNG bytes using native macOS WebKit.
+
+    Safe to call from any thread (including campaign worker QThreads); see
+    _WebKitHtmlRenderer for how the cross-thread bridging works.
+    """
+    if not _NATIVE_WEBVIEW_AVAILABLE:
+        raise _WebKitRenderError(
+            "Native WebKit HTML rendering is only available on macOS."
+        )
+    return _get_webkit_renderer().render_png(html_content)
+
+
 MAX_BODY_TABS = 50
 MAX_ATTACHMENT_TABS = 50
 MAX_SUBJECTS = 100
@@ -163,13 +481,6 @@ LOCAL_SETTINGS_STATE_KEY = "sending_settings_state"
 LOCAL_DATA_TAB_SETTINGS_KEY = "data_tab_settings_state"
 ROLE_LOCAL_ONLY = Qt.UserRole + 10
 ROLE_LOCAL_DRAFT_ID = Qt.UserRole + 11
-BUILTIN_BROWSER_DIR_NAME = "playwright-browsers"
-DEFAULT_BROWSER_DOWNLOAD_HOST = "https://cdn.playwright.dev"
-DEPENDENCY_RELEASE_TAG = "dependencies-v5"
-DEPENDENCY_RELEASE_BASE = (
-    "https://github.com/fytripscloud-lab/EzyMailer/releases/download/"
-    f"{DEPENDENCY_RELEASE_TAG}"
-)
 # Default pause between two emails from the same sender, in seconds.
 DEFAULT_SEND_DELAY_SECONDS = 0.1
 # Bumped when the default sending settings change, so settings saved under
@@ -179,15 +490,11 @@ SENDING_DEFAULTS_VERSION = 2
 # whatever else the person is doing on the machine.
 WINDOWS_ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
 _APP_NAP_ACTIVITY = None
-# Headless attachment rendering (one Playwright driver per campaign lane)
-# keeps its CDP connection for the lane's whole run instead of starting a
-# driver per email. Playwright's sync objects are bound to the thread that
-# made them, so the connection is thread-local and closed by that thread.
-_LANE_PLAYWRIGHT = threading.local()
 
 
 def _set_hidden_file_attribute(path: Path) -> None:
-    """Best-effort: mark a credential file hidden from normal file browsing.
+    """Best-effort: mark the local app data folder hidden from normal file
+    browsing (it holds the local credential/draft SQLite database).
 
     A dot-prefixed name already hides it in Finder/most Linux file managers.
     On macOS this also sets the UF_HIDDEN flag for extra concealment in
@@ -204,72 +511,6 @@ def _set_hidden_file_attribute(path: Path) -> None:
             ctypes.windll.kernel32.SetFileAttributesW(str(path), 0x02)
     except Exception:
         pass
-
-
-# Scratch space for everything a browser run leaves on disk: temporary
-# (Incognito-mode) Chrome profiles, Chrome's own scoped_dir* files and
-# Playwright's playwright-artifacts-* folders. It lives in the app's hidden
-# data folder instead of the system temp dir, and anything in it no running
-# browser is using is swept on start-up, before every new profile and on
-# exit, so a force-quit never leaves folders behind for good.
-BROWSER_TEMP_DIR = LOCAL_CACHE_DIR / "browser-temp"
-BROWSER_TEMP_PROFILE_PREFIX = "profile-"
-# Profiles this process created and has not removed yet. A sweep never
-# touches these, even before Chrome has written its lock file into them.
-_LIVE_BROWSER_PROFILE_DIRS: set[Path] = set()
-_LIVE_BROWSER_PROFILE_LOCK = threading.Lock()
-# The system temp dir as it was before _redirect_process_temp_dir, for
-# sweeping profiles older builds created there.
-_SYSTEM_TEMP_DIR = Path(tempfile.gettempdir())
-
-
-def _redirect_process_temp_dir() -> None:
-    """Point TMP/TEMP/TMPDIR at BROWSER_TEMP_DIR for this process.
-
-    Chrome and the Playwright driver inherit the environment, so their
-    scratch folders land in our folder too. Python's tempfile already
-    cached the system temp dir at import, so the app's own attachment and
-    preview temp files keep using (and cleaning) the system temp dir.
-    """
-    try:
-        BROWSER_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-        _set_hidden_file_attribute(LOCAL_CACHE_DIR)
-        _set_hidden_file_attribute(BROWSER_TEMP_DIR)
-    except OSError:
-        return
-    for name in ("TMP", "TEMP", "TMPDIR"):
-        os.environ[name] = str(BROWSER_TEMP_DIR)
-
-
-def _close_lane_playwright() -> None:
-    state = getattr(_LANE_PLAYWRIGHT, "state", None)
-    _LANE_PLAYWRIGHT.state = None
-    if state is None:
-        return
-    try:
-        state["manager"].__exit__(None, None, None)
-    except Exception:
-        pass
-
-
-@contextlib.contextmanager
-def _thread_playwright():
-    """Yield a Playwright instance usable on the calling thread.
-
-    Only one sync Playwright can run per thread, so code that runs inside a
-    campaign lane (attachment rendering) must reuse the lane's open one;
-    starting another fails with "using Playwright Sync API inside the
-    asyncio loop".
-    """
-    state = getattr(_LANE_PLAYWRIGHT, "state", None)
-    if state is not None:
-        yield state["playwright"]
-        return
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as playwright:
-        yield playwright
-
 
 
 def _windows_process_tree(root_pid: int) -> list[int]:
@@ -387,351 +628,6 @@ def _keep_app_fully_active() -> None:
             pass
 
 
-def _runtime_root() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
-
-
-def _external_dependency_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        # Installed macOS apps normally live in /Applications, which is not a
-        # writable dependency/cache location for standard users.
-        root = LOCAL_CACHE_DIR
-    else:
-        root = _runtime_root()
-    return root / ".ezymailer" / "dependencies" / DEPENDENCY_RELEASE_TAG
-
-
-def _external_dependency_asset() -> str:
-    if IS_MAC and platform.machine().lower() in {"arm64", "aarch64"}:
-        return "ezymailer-dependencies-macos-arm64.zip"
-    if IS_WINDOWS:
-        return "ezymailer-dependencies-windows-x64.zip"
-    raise RuntimeError(f"No external dependency archive is available for {platform.system()} {platform.machine()}")
-
-
-def _restore_runtime_permissions(root: Path) -> None:
-    """Restore executable bits lost when the dependency ZIP is extracted."""
-    if not root.exists():
-        return
-    executable_paths = [
-        root / "playwright" / "driver" / "node",
-        root / "playwright" / "driver" / "node.exe",
-        root / "playwright" / "driver.sh",
-    ]
-    for path in executable_paths:
-        if not path.is_file() or IS_WINDOWS:
-            continue
-        try:
-            path.chmod(path.stat().st_mode | 0o111)
-        except OSError:
-            pass
-
-
-_external_dll_directory_handles: list[object] = []
-_external_dll_directories: set[str] = set()
-
-
-def _configure_external_dll_search(root: Path) -> None:
-    """Make extracted native dependency DLLs discoverable on Windows."""
-    if not IS_WINDOWS:
-        return
-    for directory in (root, root / "PIL"):
-        if not directory.is_dir():
-            continue
-        try:
-            directory_text = str(directory.resolve())
-            if directory_text in _external_dll_directories:
-                continue
-            handle = os.add_dll_directory(directory_text)
-            _external_dll_directory_handles.append(handle)
-            _external_dll_directories.add(directory_text)
-        except (AttributeError, OSError):
-            pass
-
-
-def _extract_zip_member(archive, member, extraction_dir: Path) -> None:
-    """Extract one zip entry, restoring Unix symlinks and exec bits.
-
-    zipfile.extract() writes symlink entries as plain files containing the
-    link-target text and ignores permission bits, which corrupts a macOS
-    .app bundle (e.g. a Chromium framework's Versions/Current symlink, or
-    the main executable losing +x) and breaks its code signature. Archives
-    built with ditto store real Unix mode bits in external_attr, so recreate
-    symlinks and restore permissions from there instead.
-    """
-    unix_mode = member.external_attr >> 16
-    dest = extraction_dir / member.filename
-    if not IS_WINDOWS and stat.S_ISLNK(unix_mode):
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        link_target = archive.read(member).decode("utf-8")
-        if dest.exists() or dest.is_symlink():
-            dest.unlink()
-        dest.symlink_to(link_target)
-        return
-    archive.extract(member, extraction_dir)
-    if not IS_WINDOWS and unix_mode:
-        try:
-            dest.chmod(unix_mode & 0o777)
-        except OSError:
-            pass
-
-
-def ensure_external_dependencies(progress: Callable[[str, str, int, int], None] | None = None) -> Path:
-    """Download and extract the versioned GitHub dependency pack once."""
-    # Normal builds now bundle every library used by campaign automation.
-    # Keep the external archive only as backward compatibility for older or
-    # deliberately slim builds.
-    try:
-        from PIL import Image as _dependency_pillow_image
-        from docx import Document as _dependency_docx_document
-        from openpyxl import Workbook as _dependency_openpyxl_workbook
-        from playwright.sync_api import sync_playwright as _dependency_playwright
-        from pptx import Presentation as _dependency_pptx_presentation
-        from reportlab.pdfgen import canvas as _dependency_reportlab_canvas
-
-        _ = (
-            _dependency_pillow_image,
-            _dependency_docx_document,
-            _dependency_openpyxl_workbook,
-            _dependency_playwright,
-            _dependency_pptx_presentation,
-            _dependency_reportlab_canvas,
-        )
-        if progress:
-            progress("Dependencies already ready", "Campaign automation is available.", 100, 100)
-        return _runtime_root()
-    except ImportError:
-        pass
-
-    target = _external_dependency_dir()
-    marker = target / ".ready"
-    target.mkdir(parents=True, exist_ok=True)
-    if marker.exists():
-        _restore_runtime_permissions(target)
-        _configure_external_dll_search(target)
-        if str(target) not in sys.path:
-            sys.path.append(str(target))
-        return target
-
-    asset_name = _external_dependency_asset()
-    archive_path = target.with_suffix(".zip.part")
-    url = f"{DEPENDENCY_RELEASE_BASE}/{asset_name}"
-    if progress:
-        progress("Downloading app dependencies", "Connecting to GitHub CDN • ETA calculating", 1, 100)
-    request = urllib.request.Request(url, headers={"User-Agent": "EazyMailer"})
-    try:
-        tls_context = ssl.create_default_context(cafile=certifi.where())
-        with urllib.request.urlopen(request, timeout=30, context=tls_context) as response, archive_path.open("wb") as output:
-            total = int(response.headers.get("Content-Length") or 0)
-            downloaded = 0
-            started_at = time.monotonic()
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                output.write(chunk)
-                downloaded += len(chunk)
-                elapsed = max(time.monotonic() - started_at, 0.1)
-                speed = downloaded / elapsed
-                eta = (total - downloaded) / speed if total and speed > 0 else None
-                if eta is None:
-                    eta_text = "ETA calculating"
-                else:
-                    eta_text = f"ETA {int(eta // 60)}m {int(eta % 60):02d}s"
-                percent = int(downloaded * 85 / total) if total else 5
-                if progress:
-                    progress(
-                        "Downloading app dependencies",
-                        f"{downloaded / 1048576:.0f} MB downloaded • {eta_text}",
-                        max(1, min(85, percent)),
-                        100,
-                    )
-    except Exception:
-        archive_path.unlink(missing_ok=True)
-        raise
-
-    if progress:
-        progress("Extracting app dependencies", "Automatically extracting the downloaded runtime", 90, 100)
-    import zipfile
-
-    extraction_dir = target.with_name(target.name + ".extracting")
-    shutil.rmtree(extraction_dir, ignore_errors=True)
-    extraction_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive_path) as archive:
-        members = archive.infolist()
-        total_members = max(1, len(members))
-        for index, member in enumerate(members, start=1):
-            _extract_zip_member(archive, member, extraction_dir)
-            if progress and (index == 1 or index == total_members or index % 25 == 0):
-                progress(
-                    "Extracting app dependencies",
-                    f"Extracted {index:,} of {total_members:,} files",
-                    min(99, 90 + int(index * 9 / total_members)),
-                    100,
-                )
-    if progress:
-        progress("Finalizing app dependencies", "Completing the local runtime setup", 99, 100)
-    shutil.rmtree(target, ignore_errors=True)
-    extraction_dir.rename(target)
-    _restore_runtime_permissions(target)
-    _configure_external_dll_search(target)
-    archive_path.unlink(missing_ok=True)
-    packaged_browser = target / BUILTIN_BROWSER_DIR_NAME
-    browser_cache = _browser_cache_dir()
-    if packaged_browser.exists():
-        if browser_cache.exists():
-            shutil.rmtree(packaged_browser, ignore_errors=True)
-        else:
-            browser_cache.parent.mkdir(parents=True, exist_ok=True)
-            packaged_browser.rename(browser_cache)
-    marker = target / ".ready"
-    marker.write_text(DEPENDENCY_RELEASE_TAG, encoding="utf-8")
-    if str(target) not in sys.path:
-        sys.path.append(str(target))
-    if progress:
-        progress("Dependencies ready", "The downloaded runtime is ready to use", 100, 100)
-    return target
-
-
-def _find_first_existing(paths: list[Path]) -> Path | None:
-    for path in paths:
-        if path.exists():
-            return path
-    return None
-
-
-def _find_executable(root: Path, names: list[str]) -> Path | None:
-    for name in names:
-        direct = root / name
-        if direct.exists():
-            return direct
-    if not root.exists():
-        return None
-
-    # Playwright's browser cache has a stable two-level layout. Avoid a full
-    # recursive scan here because a completed Chromium cache is hundreds of
-    # megabytes and can otherwise delay the post-login loader for minutes.
-    version_roots = [root] if root.name.startswith("chromium-") else list(root.glob("chromium-*"))
-    for version_root in version_roots:
-        platform_roots = list(version_root.glob("chrome-*"))
-        if not platform_roots:
-            platform_roots = list(version_root.glob("chromium-*"))
-        for platform_root in platform_roots:
-            mac_app = platform_root / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing"
-            if mac_app.exists():
-                return mac_app
-            for name in names:
-                candidate = platform_root / name
-                if candidate.exists():
-                    return candidate
-    return None
-
-
-def _browser_cache_dir() -> Path:
-    override = os.getenv("EZYM_MAILER_BROWSER_CACHE_DIR", "").strip()
-    if override:
-        return Path(override).expanduser()
-
-    # Use one deterministic cache beside the portable build. Do not inspect
-    # legacy or system caches; this makes first-run behavior predictable.
-    if getattr(sys, "frozen", False):
-        return LOCAL_CACHE_DIR / BUILTIN_BROWSER_DIR_NAME
-    return _runtime_root() / ".ezymailer" / BUILTIN_BROWSER_DIR_NAME
-
-
-def _bundled_browser_dir() -> Path | None:
-    """Locate Chromium embedded by PyInstaller on macOS or Windows."""
-    if not getattr(sys, "frozen", False):
-        return None
-
-    executable_dir = Path(sys.executable).resolve().parent
-    bundle_root = Path(getattr(sys, "_MEIPASS", executable_dir)).resolve()
-    candidates = [
-        bundle_root / BUILTIN_BROWSER_DIR_NAME,
-        executable_dir / BUILTIN_BROWSER_DIR_NAME,
-        executable_dir.parent / "Resources" / BUILTIN_BROWSER_DIR_NAME,
-        executable_dir.parent / "Frameworks" / BUILTIN_BROWSER_DIR_NAME,
-    ]
-    for candidate in candidates:
-        if _cached_browser_binary(candidate) is not None:
-            return candidate
-    return None
-
-
-def _cached_browser_binary(root: Path) -> Path | None:
-    """Resolve only the expected Playwright Chromium layout."""
-    for version_root in sorted(root.glob("chromium-*")):
-        direct_paths = [
-            version_root / "chrome-mac-arm64" / "Google Chrome for Testing.app" / "Contents" / "MacOS" / "Google Chrome for Testing",
-            version_root / "chrome-win64" / "chrome.exe",
-            version_root / "chrome-win" / "chrome.exe",
-            version_root / "chrome-linux64" / "chrome",
-            version_root / "chrome-linux" / "chrome",
-        ]
-        for candidate in direct_paths:
-            if candidate.exists():
-                return candidate
-    return None
-
-
-def _installed_browser_binary() -> Path | None:
-    """Return an installed fallback browser, preferring Chromium."""
-    candidates: list[Path] = []
-    if IS_MAC:
-        for app_root in (Path("/Applications"), Path.home() / "Applications"):
-            candidates.extend(
-                [
-                    app_root / "Chromium.app/Contents/MacOS/Chromium",
-                    app_root / "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-                    app_root / "Google Chrome.app/Contents/MacOS/Google Chrome",
-                ]
-            )
-    elif IS_WINDOWS:
-        local_app_data = Path(os.getenv("LOCALAPPDATA", ""))
-        program_files = Path(os.getenv("ProgramFiles", "C:/Program Files"))
-        program_files_x86 = Path(os.getenv("ProgramFiles(x86)", "C:/Program Files (x86)"))
-        candidates.extend(
-            [
-                program_files / "Microsoft/Edge/Application/msedge.exe",
-                program_files_x86 / "Microsoft/Edge/Application/msedge.exe",
-                local_app_data / "Microsoft/Edge/Application/msedge.exe",
-                program_files / "Google/Chrome/Application/chrome.exe",
-                program_files_x86 / "Google/Chrome/Application/chrome.exe",
-                local_app_data / "Google/Chrome/Application/chrome.exe",
-            ]
-        )
-    else:
-        candidates.extend(
-            [
-                Path("/usr/bin/microsoft-edge"),
-                Path("/usr/bin/microsoft-edge-stable"),
-                Path("/usr/bin/google-chrome"),
-                Path("/usr/bin/google-chrome-stable"),
-                Path("/usr/bin/chromium"),
-            ]
-        )
-    return _find_first_existing(candidates)
-
-
-def _browser_product_name(binary: Path) -> str:
-    """Return the user-facing browser name for a selected executable."""
-    normalized = str(binary).lower().replace("\\", "/")
-    if "playwright-browsers" in normalized or "chromium-" in normalized or "chrome for testing" in normalized:
-        return "Chromium"
-    if "microsoft edge" in normalized or normalized.endswith("/msedge.exe") or "microsoft-edge" in normalized:
-        return "Microsoft Edge"
-    if "google chrome" in normalized or normalized.endswith("/chrome.exe") or "google-chrome" in normalized:
-        return "Google Chrome"
-    return "Chromium"
-
-
-def _browser_private_flag(browser_name: str) -> str:
-    """Use the private-window switch supported by the selected browser."""
-    return "--inprivate" if browser_name == "Microsoft Edge" else "--incognito"
-
-
 def _scaled_int(value: float, scale: float, minimum: int = 1) -> int:
     return max(minimum, int(round(value * scale)))
 
@@ -818,6 +714,7 @@ def _ensure_local_cache_db() -> None:
         os.chmod(LOCAL_CACHE_DIR, 0o700)
     except Exception:
         pass
+    _set_hidden_file_attribute(LOCAL_CACHE_DIR)
     if not LOCAL_CACHE_DB.exists() and LEGACY_LOCAL_CACHE_DB.exists():
         try:
             shutil.copy2(LEGACY_LOCAL_CACHE_DB, LOCAL_CACHE_DB)
@@ -1426,7 +1323,6 @@ class AppState:
     logged_in: bool = False
     auth_token: str = ""
     browser_mode: str = "Incognito"
-    email_provider: str = "Gmail"
     sending_mode: str = "SMTP"
     api_json_paths: list[str] = field(default_factory=list)
     # [{"email", "password", "host", "port", "security", "sender_name"}] — stays on this machine only.
@@ -1867,8 +1763,6 @@ class CampaignSendWorker(QObject):
         processed = 0
         total = self.task_total
         error_message = ""
-        _LANE_PLAYWRIGHT.enabled = True
-        _LANE_PLAYWRIGHT.log = self.log.emit
         try:
             task_iterator = self._iter_tasks()
             for task in task_iterator:
@@ -1964,10 +1858,6 @@ class CampaignSendWorker(QObject):
         except Exception as exc:
             error_message = str(exc)
             self.log.emit(f"[{self._timestamp()}] {self.window_label} failed to read its recipient queue: {error_message}")
-        finally:
-            _LANE_PLAYWRIGHT.enabled = False
-            _LANE_PLAYWRIGHT.log = None
-            _close_lane_playwright()
 
         if self.cleanup_callback is not None:
             try:
@@ -4159,11 +4049,12 @@ class NativeWebPreviewWidget(QWidget):
     them, Qt's own compositing paints over the embedded WKWebView every
     frame, leaving it blank. Confirmed by live testing, not documentation.
 
-    Without WebKit (Windows), the page is rendered to an image by
-    `image_renderer` — the same headless Chromium that renders the real
-    attachment — and shown in a scroll area. If that isn't available
-    (Chromium not downloaded yet, or the render fails), it falls back to
-    Qt's own basic HTML viewer so the preview is never blank.
+    Without WebKit (Windows, not shipped currently), the page is rendered
+    to an image by `image_renderer` — the same native WebKit renderer that
+    renders the real attachment — and shown in a scroll area. If that
+    isn't available (image_renderer is None, or the render fails/errors —
+    e.g. because it isn't macOS), it falls back to Qt's own basic HTML
+    viewer so the preview is never blank.
     """
 
     def __init__(self, parent: QWidget | None = None, image_renderer: Callable[[str], bytes] | None = None):
@@ -5372,7 +5263,6 @@ class DashboardPage(QWidget):
         # multiple campaign signals arrive.
         self.send_log_view = QPlainTextEdit()
         self.progress_bar = QProgressBar()
-        self.active_windows_value = QLabel("0")
         self.campaign_progress_text = QLabel("0 / 0 sent")
         self.start_campaign_button = QPushButton("Start Campaign")
         self.campaign_pause_button = QPushButton("Pause Campaign")
@@ -5420,7 +5310,6 @@ class DashboardPage(QWidget):
         self.automatic_send_checkbox = QCheckBox("Automatic (no delay)")
         self.fast_compose_checkbox = QCheckBox("Reuse one warm Gmail tab (faster, lower CPU)")
         self._campaign_threads: list[QThread] = []
-        self._api_accounts: list[ApiAccountHandle] = []
         self._smtp_accounts: list[SmtpAccountHandle] = []
         self._lane_queue: SmtpRecipientQueue | None = None
         self._lane_task_factory: Callable[[str], dict[str, str]] | None = None
@@ -5506,7 +5395,6 @@ class DashboardPage(QWidget):
         self._tag_definitions: list[dict[str, str]] = self._default_tag_definitions()
         self._row_animations: list[QPropertyAnimation] = []
         self._floating_windows: list[QDialog] = []
-        self._browser_sessions: list[BrowserSessionHandle] = []
         self._subject_list_visible = False
         self._pending_launch_target: int | None = None
         self._build_ui()
@@ -7921,7 +7809,7 @@ class DashboardPage(QWidget):
 
     def _attachment_pdf_downloader(self, recipient: str, subject: str, tag_values: dict[str, str]) -> Callable[[str], None]:
         """Download PDF handler for an attachment preview: builds the PDF with
-        the same HTML -> Chromium JPG -> PDF pipeline as a real send
+        the same HTML -> WebKit JPG -> PDF pipeline as a real send
         (_compose_attachment_paths), from the exact resolved HTML shown."""
 
         def download(preview_html: str) -> None:
@@ -8123,7 +8011,7 @@ class DashboardPage(QWidget):
         return card
 
     def _has_active_session(self) -> bool:
-        return bool(self._browser_sessions) or bool(self._api_accounts) or self._campaign_active
+        return self._campaign_active
 
     def _update_sending_mode_lock(self) -> None:
         """EzySMTP only ever sends via SMTP; nothing to lock/unlock."""
@@ -8609,21 +8497,6 @@ class DashboardPage(QWidget):
             return
         _upsert_ui_state(LOCAL_BROWSER_STATE_KEY, self._current_browser_state_payload())
 
-    def _browser_binary(self) -> Path | None:
-        env_binary = os.getenv("EZYM_MAILER_BROWSER_BINARY", "").strip()
-        if env_binary:
-            candidate = Path(env_binary).expanduser()
-            if candidate.exists():
-                return candidate
-        # The Playwright-managed Chromium build matches the bundled driver
-        # and is therefore the stable default for multi-tab automation.
-        bundled_browser_dir = _bundled_browser_dir()
-        return (
-            (_cached_browser_binary(bundled_browser_dir) if bundled_browser_dir else None)
-            or _cached_browser_binary(_browser_cache_dir())
-            or _installed_browser_binary()
-        )
-
     def _handle_reset(self) -> None:
         self.state.body_mode = "Normal Message"
         self.state.ai_provider = "ChatGPT"
@@ -9008,7 +8881,7 @@ class DashboardPage(QWidget):
         self._update_campaign_action_state()
 
     def _refresh_window_campaign_counts(self, *, refresh_ui: bool = True) -> None:
-        for session in (*self._browser_sessions, *self._api_accounts, *self._smtp_accounts):
+        for session in self._smtp_accounts:
             lane_ids = [
                 lane_id
                 for lane_id, parent_id in self._campaign_lane_parents.items()
@@ -9066,7 +8939,7 @@ class DashboardPage(QWidget):
         lane_queue = self._lane_queue
         self._lane_queue = None
         if lane_queue is not None:
-            for row in (*self._smtp_accounts, *self._api_accounts, *self._browser_sessions):
+            for row in self._smtp_accounts:
                 row.paused = False
                 if row.lane_state != "done":
                     row.lane_state = "idle"
@@ -9400,7 +9273,7 @@ class DashboardPage(QWidget):
         self._lane_name_pickers = self._build_campaign_unique_pickers()
         self._lane_taken_names = self._taken_sender_names()
         self._lane_row_of.clear()
-        for row in (*self._smtp_accounts, *self._api_accounts, *self._browser_sessions):
+        for row in self._smtp_accounts:
             if isinstance(row, SmtpAccountHandle):
                 smtp_sender.close(row.connection)
                 row.connection = None
@@ -9570,62 +9443,12 @@ class DashboardPage(QWidget):
         return inner
 
     def _render_html_to_jpg(self, html_content: str, output_path: Path) -> None:
-        ensure_external_dependencies()
         from PIL import Image
 
         html_content = html_content.strip() or "<html><body></body></html>"
-        with _thread_playwright() as playwright:
-            binary = self._browser_binary()
-            if binary is None:
-                raise RuntimeError("No bundled Chromium runtime was found for this app.")
-            browser = playwright.chromium.launch(
-                headless=True,
-                executable_path=str(binary),
-                args=["--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage"],
-            )
-            try:
-                context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
-                context.route(
-                    "**/*",
-                    lambda route: route.abort()
-                    if (
-                        route.request.resource_type in {"image", "media", "font", "stylesheet", "xhr", "fetch", "script"}
-                        and not route.request.url.startswith("data:")
-                    )
-                    else route.continue_(),
-                )
-                page = context.new_page()
-                page.set_content(html_content, wait_until="domcontentloaded", timeout=15000)
-                page.emulate_media(media="screen")
-                page.wait_for_timeout(500)
-                width = int(page.evaluate(
-                    """
-                    () => Math.max(
-                        document.body.scrollWidth,
-                        document.documentElement.scrollWidth,
-                        window.innerWidth
-                    )
-                    """
-                ) or 1440)
-                height = int(page.evaluate(
-                    """
-                    () => Math.max(
-                        document.body.scrollHeight,
-                        document.documentElement.scrollHeight,
-                        window.innerHeight
-                    )
-                    """
-                ) or 900)
-                width = max(800, min(width + 40, 2400))
-                height = max(600, min(height + 40, 5000))
-                page.set_viewport_size({"width": width, "height": height})
-                page.wait_for_timeout(250)
-                png_path = output_path.with_suffix(".png")
-                page.screenshot(path=str(png_path), full_page=True)
-            finally:
-                browser.close()
+        png_bytes = _render_html_to_png_via_webkit(html_content)
 
-        image = Image.open(png_path)
+        image = Image.open(BytesIO(png_bytes))
         try:
             if image.mode in {"RGBA", "LA"}:
                 background = Image.new("RGB", image.size, (255, 255, 255))
@@ -9636,14 +9459,9 @@ class DashboardPage(QWidget):
             _trim_side_gaps(flattened).save(output_path, format="JPEG", quality=92, optimize=True)
         finally:
             image.close()
-            try:
-                png_path.unlink(missing_ok=True)
-            except Exception:
-                pass
         return
 
     def _attachment_image_size(self, jpg_path: Path) -> tuple[int, int]:
-        ensure_external_dependencies()
         from PIL import Image
 
         image = Image.open(jpg_path)
@@ -9656,7 +9474,6 @@ class DashboardPage(QWidget):
             image.close()
 
     def _export_jpg_to_format(self, jpg_path: Path, format_value: str, output_path: Path) -> Path:
-        ensure_external_dependencies()
         from docx import Document
         from docx.shared import Inches
         from openpyxl import Workbook
@@ -9795,7 +9612,6 @@ class DashboardPage(QWidget):
         already_resolved: bool = False,
         temp_dir: Path | None = None,
     ) -> list[Path]:
-        ensure_external_dependencies()
         temp_dir = temp_dir or Path(tempfile.mkdtemp(prefix="ezymailer-gmail-"))
         resolved_attachment_html = attachment_html if already_resolved else self._apply_tags_to_text(attachment_html, recipient, subject)
         base_name = self._attachment_output_name_base(
@@ -11604,7 +11420,6 @@ class DashboardPage(QWidget):
         current_body = self._current_body_widget()
         if current_body is not None:
             current_body.set_mode(self.state.body_mode)
-        self.active_windows_value.setText(str(len(self._browser_sessions)))
         self.launch_preset_label.setText(self.state.launch_preset or "None")
         self.progress_bar.setValue(0)
         self.ai_provider_combo.blockSignals(True)
@@ -11912,11 +11727,6 @@ class MainWindow(QMainWindow):
         self.launch_loader.close()
         self.setEnabled(True)
         self.activateWindow()
-
-    # EzySMTP has no interactive browser automation: the only Chromium use is
-    # headless, on-demand HTML->image rendering for generated attachments
-    # (see _render_html_to_jpg), which lazily downloads/launches it itself
-    # the first time it's actually needed. No eager bootstrap-at-login step.
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -12737,7 +12547,7 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
-    _redirect_process_temp_dir()
+    _ensure_local_cache_db()
     _keep_app_fully_active()
     try:
         ensure_api_server()
